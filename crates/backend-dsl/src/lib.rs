@@ -7,7 +7,9 @@
 //! and typed data contracts, and lowers them into target-neutral operations with
 //! namespaced metadata. It does not emit TypeScript or NestJS code.
 
-use krunt_diagnostics::{CompilerStage, Diagnostic, DiagnosticCode, GraphElementId, Severity};
+use krunt_diagnostics::{
+	CompilerStage, Diagnostic, DiagnosticCode, GraphElementId, RelatedElement, Severity,
+};
 use krunt_graph_model::{
 	EdgeKind, GraphDocument, Node, NodeId, NodeTypeId, PluginReference, PortDirection, PortId,
 	PortKind, Subgraph, SubgraphId,
@@ -1035,6 +1037,7 @@ impl krunt_plugin_api::SemanticPlugin for BackendDslPlugin {
 		diagnostics.extend(validate_subgraph_references(document));
 		diagnostics.extend(validate_entity_names(document));
 		diagnostics.extend(validate_route_request_entities(document));
+		diagnostics.extend(validate_route_conflicts(document));
 		diagnostics.extend(validate_response_body_type_references(document));
 		diagnostics.extend(validate_repository_references(document));
 		diagnostics.extend(validate_query_references(document));
@@ -2407,6 +2410,56 @@ fn validate_route_request_entities(document: &GraphDocument) -> Vec<Diagnostic> 
 			))
 		})
 		.collect()
+}
+
+fn validate_route_conflicts(document: &GraphDocument) -> Vec<Diagnostic> {
+	let mut routes = document
+		.nodes()
+		.iter()
+		.filter(|node| node.type_id().as_str() == HTTP_ROUTE_NODE_TYPE)
+		.filter_map(|node| {
+			route_properties(node)
+				.ok()
+				.map(|properties| (node, properties))
+		})
+		.collect::<Vec<_>>();
+	routes.sort_by_key(|(node, _)| node.id());
+
+	let mut declared = BTreeMap::<(String, String), NodeId>::new();
+	let mut diagnostics = Vec::new();
+	for (route, properties) in routes {
+		let key = (properties.method.clone(), properties.path.clone());
+		if let Some(existing) = declared.get(&key).copied() {
+			diagnostics.push(route_conflict_diagnostic(route, existing, &properties));
+		} else {
+			declared.insert(key, route.id());
+		}
+	}
+	diagnostics
+}
+
+fn route_conflict_diagnostic(
+	route: &Node,
+	existing: NodeId,
+	properties: &RouteProperties,
+) -> Diagnostic {
+	Diagnostic::new(
+		DiagnosticCode::new("BACKEND_DSL.HTTP_ROUTE_DUPLICATE")
+			.expect("static diagnostic code is valid"),
+		Severity::ERROR,
+		CompilerStage::SEMANTIC_ANALYSIS,
+		format!(
+			"HTTP Route {} {} duplicates route node {}; method/path pairs must be unique.",
+			properties.method,
+			properties.path,
+			existing.as_u64()
+		),
+		GraphElementId::NODE(route.id()),
+	)
+	.expect("static Backend DSL diagnostic is valid")
+	.with_related([RelatedElement::new(GraphElementId::NODE(existing))
+		.with_role("conflicting_route")
+		.expect("static diagnostic role is valid")])
 }
 
 fn validate_repository_references(document: &GraphDocument) -> Vec<Diagnostic> {
@@ -5384,6 +5437,49 @@ mod tests {
 			diagnostics[0].code().as_str(),
 			"BACKEND_DSL.HTTP_ROUTE_MISSING_RESPONSE"
 		);
+	}
+
+	#[test]
+	fn duplicate_http_routes_are_rejected_with_related_route_traceability() {
+		let metadata = krunt_graph_model::GraphMetadata::new(
+			krunt_graph_model::GraphId::new(3).unwrap(),
+			"backend-v1",
+			"krunt-test",
+		)
+		.unwrap();
+		let mut builder = krunt_graph_model::GraphBuilder::new(metadata);
+		builder
+			.add_node(route(&[
+				("method", Value::String("GET".to_string())),
+				("path", Value::String("/users".to_string())),
+			]))
+			.unwrap();
+		let duplicate = Node::new(
+			NodeId::new(2).unwrap(),
+			NodeTypeId::new(HTTP_ROUTE_NODE_TYPE).unwrap(),
+		)
+		.with_property("method", Value::String("get".to_string()))
+		.unwrap()
+		.with_property("path", Value::String("/users".to_string()))
+		.unwrap();
+		builder.add_node(duplicate).unwrap();
+		let document = builder.build().unwrap();
+		let diagnostics = BackendDslPlugin::new().analyze_graph(&document);
+		let diagnostic = diagnostics
+			.iter()
+			.find(|diagnostic| diagnostic.code().as_str() == "BACKEND_DSL.HTTP_ROUTE_DUPLICATE")
+			.expect("duplicate route diagnostic");
+
+		assert_eq!(
+			diagnostic.primary(),
+			GraphElementId::NODE(NodeId::new(2).unwrap())
+		);
+		assert_eq!(diagnostic.related().len(), 1);
+		assert_eq!(
+			diagnostic.related()[0].element(),
+			GraphElementId::NODE(NodeId::new(1).unwrap())
+		);
+		assert_eq!(diagnostic.related()[0].role(), Some("conflicting_route"));
 	}
 
 	#[test]

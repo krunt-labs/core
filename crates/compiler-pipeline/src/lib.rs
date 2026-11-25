@@ -195,6 +195,7 @@ impl Default for CompilerPipeline {
 mod tests {
 	use super::*;
 	use krunt_backend_dsl::{HTTP_REQUEST_TYPE, HTTP_ROUTE_NODE_TYPE, SUCCESS_RESPONSE_NODE_TYPE};
+	use krunt_diagnostics::GraphElementId;
 	use krunt_graph_model::{
 		Edge, EdgeId, EdgeKind, GraphBuilder, GraphId, GraphMetadata, Node, NodeId, NodeTypeId,
 		Port, PortDirection, PortId, PortKind, TypeReference,
@@ -277,6 +278,41 @@ mod tests {
 		builder.build().unwrap()
 	}
 
+	fn duplicate_route_document() -> GraphDocument {
+		let metadata =
+			GraphMetadata::new(GraphId::new(2).unwrap(), "backend-v1", "krunt-test").unwrap();
+		let route = |id: u64, method: &str, execution_port: u64, data_port: u64| {
+			let mut node = Node::new(
+				NodeId::new(id).unwrap(),
+				NodeTypeId::new(HTTP_ROUTE_NODE_TYPE).unwrap(),
+			)
+			.with_property("method", Value::String(method.to_string()))
+			.unwrap()
+			.with_property("path", Value::String("/users".to_string()))
+			.unwrap();
+			node.add_port(Port::new(
+				PortId::new(execution_port).unwrap(),
+				PortDirection::OUTPUT,
+				PortKind::EXECUTION,
+			))
+			.unwrap();
+			node.add_port(
+				Port::new(
+					PortId::new(data_port).unwrap(),
+					PortDirection::OUTPUT,
+					PortKind::DATA,
+				)
+				.with_type_reference(TypeReference::new(HTTP_REQUEST_TYPE).unwrap()),
+			)
+			.unwrap();
+			node
+		};
+		let mut builder = GraphBuilder::new(metadata);
+		builder.add_node(route(1, "GET", 11, 12)).unwrap();
+		builder.add_node(route(2, "get", 21, 22)).unwrap();
+		builder.build().unwrap()
+	}
+
 	#[test]
 	fn compiles_a_graph_into_a_deterministic_nestjs_artifact() {
 		let pipeline = CompilerPipeline::new();
@@ -308,5 +344,31 @@ mod tests {
 			.iter()
 			.any(|diagnostic| diagnostic.code().as_str()
 				== "BACKEND_DSL.HTTP_ROUTE_MISSING_RESPONSE"));
+	}
+
+	#[test]
+	fn blocks_ambiguous_http_routes_before_backend_generation() {
+		let error = CompilerPipeline::new()
+			.compile(
+				&duplicate_route_document(),
+				CompilationTarget::TYPESCRIPT_NESTJS,
+			)
+			.expect_err("duplicate HTTP routes must not generate a project");
+
+		let diagnostics = error.diagnostics().expect("expected compiler diagnostics");
+		let duplicate = diagnostics
+			.as_slice()
+			.iter()
+			.find(|diagnostic| diagnostic.code().as_str() == "BACKEND_DSL.HTTP_ROUTE_DUPLICATE")
+			.expect("duplicate route diagnostic");
+		assert_eq!(
+			duplicate.primary(),
+			GraphElementId::NODE(NodeId::new(2).unwrap())
+		);
+		assert_eq!(duplicate.related().len(), 1);
+		assert_eq!(
+			duplicate.related()[0].element(),
+			GraphElementId::NODE(NodeId::new(1).unwrap())
+		);
 	}
 }
