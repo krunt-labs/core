@@ -1784,14 +1784,18 @@ fn krunt_runtime(program: &NestJsProgram) -> String {
       headers: request === undefined ? undefined : { 'content-type': 'application/json' },
     });
     const text = await response.text();
-    if (text.length === 0) {
-      return undefined;
+    const body = text.length === 0 ? undefined : (() => {
+      try {
+        return JSON.parse(text) as unknown;
+      } catch {
+        return text;
+      }
+    })();
+    if (response.ok === false) {
+      const detail = typeof body === 'string' ? body : JSON.stringify(body);
+      throw new Error(`HTTP request failed with status ${response.status}: ${detail}`);
     }
-    try {
-      return JSON.parse(text) as unknown;
-    } catch {
-      return text;
-    }
+    return body;
   }
 
 "#,
@@ -3922,12 +3926,28 @@ import { KruntRuntimeService } from './src/krunt-runtime';
 
 async function main(): Promise<void> {
   globalThis.fetch = (async () => ({
+    ok: true,
+    status: 200,
     text: async () => JSON.stringify({ ok: true }),
   })) as unknown as typeof fetch;
   const runtime = new KruntRuntimeService();
   await execute_1(undefined, runtime);
   if ((await runtime.storageRead('users')) !== undefined) {
     throw new Error('expected the generated read effect to observe an empty store');
+  }
+
+  globalThis.fetch = (async () => ({
+    ok: false,
+    status: 502,
+    text: async () => 'upstream unavailable',
+  })) as unknown as typeof fetch;
+  try {
+    await runtime.httpRequest('GET', 'https://example.test/unavailable', undefined);
+    throw new Error('expected non-2xx HTTP responses to fail');
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes('status 502')) {
+      throw error;
+    }
   }
 }
 

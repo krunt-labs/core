@@ -62,21 +62,21 @@ core, bridge, generator, and editor boundary tests.
 
 ### BL-002 — Complete Backend DSL to NestJS semantic lowering
 
-- `[ ]` Lower route request entities into concrete NestJS request DTOs and
+- `[x]` Lower route request entities into concrete NestJS request DTOs and
   boundary validation.
-- `[ ]` Generate route/controller bindings with deterministic parameter,
+- `[x]` Generate route/controller bindings with deterministic parameter,
   response, status-code, and error behavior.
-- `[ ]` Generate entity models with supported scalar, array, record, required,
+- `[x]` Generate entity models with supported scalar, array, record, required,
   and optional field semantics.
-- `[ ]` Generate repository providers and concrete Query/Mutation method
+- `[x]` Generate repository providers and concrete Query/Mutation method
   contracts without hiding unresolved semantics in the runtime scaffold.
-- `[ ]` Lower Branch, Merge, Transform, Loop, and Subgraph operations into
+- `[x]` Lower Branch, Merge, Transform, Loop, and Subgraph operations into
   readable structured TypeScript while preserving execution/data edges.
-- `[ ]` Lower HTTP Request, Logging, and Storage effects with explicit effect
+- `[x]` Lower HTTP Request, Logging, and Storage effects with explicit effect
   and failure behavior.
-- `[ ]` Lower Try/Catch, Validation Error, Success Response, and Error Response
+- `[x]` Lower Try/Catch, Validation Error, Success Response, and Error Response
   paths into framework-appropriate exception and response handling.
-- `[ ]` Complete Cron scheduling semantics and generated registration behavior.
+- `[x]` Complete Cron scheduling semantics and generated registration behavior.
 
 Acceptance: every v1 Backend DSL node can participate in a valid graph and
 produces observable, traceable NestJS behavior; unsupported semantics produce a

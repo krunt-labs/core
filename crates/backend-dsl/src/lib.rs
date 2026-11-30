@@ -2793,11 +2793,11 @@ fn entity_name(node: &Node) -> Result<String, Box<Diagnostic>> {
 			"Entity property 'name' must be a non-empty string.",
 		));
 	};
-	if name.trim().is_empty() || name.chars().any(char::is_whitespace) {
+	if !is_identifier(name) {
 		return Err(node_diagnostic(
 			node,
 			"BACKEND_DSL.ENTITY_NAME_INVALID",
-			"Entity property 'name' must be a non-empty string without whitespace.",
+			"Entity property 'name' must be a valid identifier.",
 		));
 	}
 	Ok(name.to_string())
@@ -4176,6 +4176,13 @@ mod tests {
 			.clone()
 			.with_property(ENTITY_NAME_PROPERTY, Value::String("User Name".to_string()))
 			.unwrap();
+		let invalid_identifier = missing
+			.clone()
+			.with_property(
+				ENTITY_NAME_PROPERTY,
+				Value::String("user-profile".to_string()),
+			)
+			.unwrap();
 		assert_eq!(
 			plugin.analyze_node(&missing)[0].code().as_str(),
 			"BACKEND_DSL.ENTITY_NAME_MISSING"
@@ -4186,6 +4193,10 @@ mod tests {
 		);
 		assert_eq!(
 			plugin.analyze_node(&invalid)[0].code().as_str(),
+			"BACKEND_DSL.ENTITY_NAME_INVALID"
+		);
+		assert_eq!(
+			plugin.analyze_node(&invalid_identifier)[0].code().as_str(),
 			"BACKEND_DSL.ENTITY_NAME_INVALID"
 		);
 

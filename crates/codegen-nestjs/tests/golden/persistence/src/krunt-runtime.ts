@@ -28,14 +28,18 @@ export class KruntRuntimeService implements KruntRuntime {
       headers: request === undefined ? undefined : { 'content-type': 'application/json' },
     });
     const text = await response.text();
-    if (text.length === 0) {
-      return undefined;
+    const body = text.length === 0 ? undefined : (() => {
+      try {
+        return JSON.parse(text) as unknown;
+      } catch {
+        return text;
+      }
+    })();
+    if (response.ok === false) {
+      const detail = typeof body === 'string' ? body : JSON.stringify(body);
+      throw new Error(`HTTP request failed with status ${response.status}: ${detail}`);
     }
-    try {
-      return JSON.parse(text) as unknown;
-    } catch {
-      return text;
-    }
+    return body;
   }
 
   async query<TOutput>(name: string, repository: string): Promise<TOutput> {
