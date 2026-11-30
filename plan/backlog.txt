@@ -1,0 +1,347 @@
+# Krunt RFC-Aligned Backlog
+
+This is the shared implementation backlog for Krunt and Graph Giraffe. It is
+derived from `plan/architecture/RFC-001.md`, the Backend Tool PRD, and the
+current implementation. The RFC and PRD remain the architectural sources of
+truth; this file tracks executable work and acceptance criteria.
+
+Status:
+
+- `[ ]` pending
+- `[~]` in progress or partially complete
+- `[x]` complete
+- `[D]` deferred by an explicit RFC/PRD decision
+
+The parent repository and the independent `editor/` repository may implement
+items separately. Every cross-layer item must preserve the dependency direction
+and invariants in RFC §30.
+
+## Current baseline
+
+The following foundations already exist and are not repeated as open tasks:
+
+- `[x]` Domain-neutral Rust graph model with stable IDs, semantic ports,
+  execution/data edges, groups, subgraphs, deterministic JSON, and structural
+  validation.
+- `[x]` Plugin registry and serializable catalog boundary with deterministic
+  ownership checks.
+- `[x]` Initial reusable type system, contract validation, capability/effect
+  metadata, and Backend DSL descriptors for the v1 node families.
+- `[x]` Rust compiler orchestration, structured diagnostics, error blocking,
+  source-mapped universal IR, and initial reachability/cycle/Loop validation.
+- `[x]` Initial IR optimization, TypeScript language backend, NestJS framework
+  backend, generated project archive, WASM/JSON bridge, and compiler pipeline.
+- `[x]` React Flow editor adapter, generic catalog-driven presentation,
+  commands, undo/redo, persistence fixtures, diagnostics loop, and compiler
+  transport seam in the independent editor repository.
+- `[x]` RFC decisions recorded for TypeScript/NestJS first, push-controlled
+  execution with pull-oriented data dependencies, error diagnostics blocking
+  generation, broad layer-pane topics, and deferred sandboxing.
+
+## Next implementation sequence — v1 vertical slice
+
+These are the immediate tasks. Complete them in order unless a dependency is
+explicitly marked otherwise.
+
+### BL-001 — End-to-end HTTP route acceptance fixture
+
+- `[x]` Create one canonical fixture containing an HTTP Route, request/entity
+  validation, Repository/Query, typed Transform, Success Response, and an
+  Error/Try-Catch path.
+- `[x]` Run the fixture through graph parsing, semantic analysis, type and
+  contract validation, universal IR, TypeScript IR, and NestJS generation.
+- `[x]` Exercise the same fixture through the editor projection and compiler
+  bridge.
+- `[x]` Verify node/port/edge IDs survive diagnostics, IR source maps, and
+  generated traceability comments.
+- `[x]` Add an invalid variant and prove that error diagnostics prevent any
+  generated artifact from being returned.
+
+Acceptance: the fixture is deterministic, readable, runnable, and covered by
+core, bridge, generator, and editor boundary tests.
+
+### BL-002 — Complete Backend DSL to NestJS semantic lowering
+
+- `[ ]` Lower route request entities into concrete NestJS request DTOs and
+  boundary validation.
+- `[ ]` Generate route/controller bindings with deterministic parameter,
+  response, status-code, and error behavior.
+- `[ ]` Generate entity models with supported scalar, array, record, required,
+  and optional field semantics.
+- `[ ]` Generate repository providers and concrete Query/Mutation method
+  contracts without hiding unresolved semantics in the runtime scaffold.
+- `[ ]` Lower Branch, Merge, Transform, Loop, and Subgraph operations into
+  readable structured TypeScript while preserving execution/data edges.
+- `[ ]` Lower HTTP Request, Logging, and Storage effects with explicit effect
+  and failure behavior.
+- `[ ]` Lower Try/Catch, Validation Error, Success Response, and Error Response
+  paths into framework-appropriate exception and response handling.
+- `[ ]` Complete Cron scheduling semantics and generated registration behavior.
+
+Acceptance: every v1 Backend DSL node can participate in a valid graph and
+produces observable, traceable NestJS behavior; unsupported semantics produce a
+structured generator diagnostic instead of being silently omitted.
+
+### BL-003 — Generated-project release gate
+
+- `[ ]` Generate complete golden NestJS projects for route, persistence,
+  effects, control flow, error handling, and cron fixtures.
+- `[ ]` Type-check and format every representative generated project.
+- `[ ]` Run generated tests and smoke-start at least one success and one error
+  route.
+- `[ ]` Verify generated projects run without editor, compiler, or AI runtime
+  dependencies.
+- `[ ]` Compare repeated compilations byte-for-byte, including file paths,
+  archive entries, and file contents.
+- `[ ]` Generate readable README content describing routes, entities, setup,
+  and ownership/regeneration behavior.
+
+Acceptance: generated output is independently runnable, deterministic, readable,
+and passes the release quality gate.
+
+### BL-004 — End-to-end source traceability
+
+- `[ ]` Define the source-map contract for graph nodes, ports, and edges across
+  universal IR, TypeScript IR, NestJS program data, generated files, and
+  generated line/region metadata.
+- `[ ]` Expose traceability in compiler responses and generated artifact
+  manifests.
+- `[ ]` Add editor navigation from a diagnostic or generated-file reference
+  back to the graph element.
+- `[ ]` Define the future runtime stack-trace mapping contract without making
+  runtime execution part of compilation.
+
+Acceptance: a user can follow a compiler or generated-artifact reference back
+to the originating graph element without parsing diagnostic prose.
+
+## Structural graph and persistence
+
+### BL-010 — Graph schema migrations
+
+- `[ ]` Implement versioned graph-document migrations in the Rust graph model.
+- `[ ]` Preserve unknown namespaced extensions where safe and reject
+  unsupported/future versions with structured diagnostics.
+- `[ ]` Add old-version fixtures, migration tests, deterministic post-migration
+  serialization tests, and editor migration messaging.
+- `[ ]` Connect migration handling to compiler bridge requests and editor open/
+  save workflows.
+
+Acceptance: supported older documents migrate deterministically; unsupported
+documents fail closed without reaching semantic compilation.
+
+### BL-011 — Complete subgraph boundary semantics
+
+- `[ ]` Finish reusable subgraph input/output command and navigation behavior in
+  the editor.
+- `[ ]` Validate boundary ports, ownership, data/control edges, and nested
+  subgraph references across the compiler and Backend DSL.
+- `[ ]` Define and test subgraph invocation, inlining, and source-map behavior.
+- `[D]` Keep unrestricted recursion deferred until invocation semantics and
+  termination guarantees are explicitly designed.
+
+## Type system and semantic contracts
+
+### BL-020 — Complete constraint solving and inference
+
+- `[ ]` Finish deterministic inference for records/objects, collections,
+  generics, `Option`, `Result`, `Future`, and `Stream`.
+- `[ ]` Define and test variance, union/intersection normalization, generic
+  instantiation, occurs-check behavior, and recursive constraint bounds.
+- `[ ]` Report ambiguity and contradictory constraints with stable graph source
+  references instead of choosing an environment-dependent result.
+- `[ ]` Add multi-edge, reordered-input, and nested-generic fixtures.
+
+Acceptance: valid constraints resolve deterministically and invalid,
+ambiguous, or recursive constraints produce stable diagnostics.
+
+### BL-021 — Finish contract, capability, and effect semantics
+
+- `[ ]` Define the v1 purity/effect policy for reads, writes, logging, time,
+  randomness, network, and async behavior.
+- `[ ]` Validate effect ordering and required capabilities across all legal
+  execution paths, not only directly connected node pairs.
+- `[ ]` Detect dead branches, missing responses, unreachable entry graphs, and
+  unsafe impure operations with stable diagnostics.
+- `[ ]` Add contract fixtures for each Backend DSL node and invalid combination.
+
+Acceptance: semantic analysis is authoritative and no generator must infer or
+silently repair missing contract facts.
+
+### BL-022 — Versioned plugin SDK hardening
+
+- `[ ]` Define compatibility rules for plugin, node-type, catalog, and semantic
+  versions.
+- `[ ]` Add missing/incompatible plugin diagnostics and deterministic version
+  resolution.
+- `[ ]` Add a second synthetic plugin implementation that compiles through the
+  generic registry without importing Backend DSL code.
+- `[ ]` Publish extension documentation, examples, descriptor schemas, and
+  lifecycle expectations for load/register/initialize/compile/dispose.
+- `[D]` Keep v1 plugins linked Rust crates; defer dynamic-library ABI,
+  distribution, signing, and marketplace decisions.
+
+## Compiler, IR, and optimization
+
+### BL-030 — Make the compiler pipeline contract explicit
+
+- `[ ]` Document and test the exact stage order: parse/schema, plugin resolve,
+  graph views, semantic analysis, type solving, contracts/capabilities,
+  whole-graph validation, lowering, optimization, and generation.
+- `[ ]` Add stage-level fixtures proving short-circuit behavior and stable
+  diagnostics when multiple stages find errors.
+- `[ ]` Ensure CLI/service/WASM adapters expose equivalent request, response,
+  error, and determinism behavior.
+
+### BL-031 — Version and verify universal IR
+
+- `[ ]` Define universal IR compatibility/version policy and migration behavior
+  for any public or persisted IR representation.
+- `[ ]` Verify every IR operation has explicit control/data dependencies, types,
+  effects, async semantics, and source mappings.
+- `[ ]` Add insertion-order, repeat-lowering, construction-rejection, and
+  source-map preservation fixtures.
+- `[ ]` Keep framework imports, filenames, editor state, and unresolved plugin
+  property bags out of universal IR.
+
+### BL-032 — Semantic-preserving optimization suite
+
+- `[ ]` Implement dependency pruning with effect and source-map preservation.
+- `[ ]` Implement safe subgraph flattening/inlining with recursion guards.
+- `[ ]` Extend constant folding only for proven pure operations.
+- `[ ]` Evaluate common-subgraph elimination, scheduling, parallelization, and
+  memoization only after capability/effect proofs and pass contracts exist.
+- `[ ]` Add before/after semantic-equivalence and pass-idempotence fixtures.
+
+Acceptance: each pass declares invariants, preserves observable semantics, is
+deterministic, and never reorders impure effects without an explicit rule.
+
+### BL-033 — Incremental compilation
+
+- `[ ]` Define graph/document change identities and affected-subgraph analysis.
+- `[ ]` Cache structural, semantic, type, IR, and generated results only when
+  their source/version dependencies match.
+- `[ ]` Add cancellation, invalidation, stale-result rejection, and
+  deterministic incremental-vs-clean compilation tests.
+- `[D]` Treat incremental compilation as a post-first-release optimization
+  unless performance evidence promotes it.
+
+## Editor and renderer boundaries
+
+### BL-040 — Finish the editor product workflow
+
+- `[ ]` Complete design-system integration and verify all interface primitives
+  use shared theme, typography, spacing, and accessibility tokens.
+- `[ ]` Finish open/save, presentation snapshot persistence, schema migration
+  messaging, generated-file preview, and deterministic archive download UX.
+- `[ ]` Add keyboard navigation, focus management, reduced-motion behavior,
+  screen-reader names, and accessible diagnostics navigation.
+- `[ ]` Complete subgraph navigation and reversible subgraph commands.
+- `[ ]` Keep compilation logs structured by layer and phase; add runtime stack
+  traces only after the runtime traceability contract exists.
+
+### BL-041 — Editor hardening and conformance
+
+- `[ ]` Add fuzz/property tests for malformed documents, catalogs, diagnostics,
+  and long command sequences.
+- `[ ]` Add large-graph rendering and interaction benchmarks against the RFC
+  performance targets.
+- `[ ]` Enforce architecture checks preventing Backend DSL imports in editor
+  kernel and renderer code.
+- `[ ]` Expand React Flow/test-renderer conformance fixtures for semantic ports,
+  edge kinds, diagnostics, selection, and viewport state.
+
+### BL-042 — Graph Giraffe renderer replacement
+
+- `[ ]` Define the renderer-neutral adapter and command conformance checklist.
+- `[ ]` Implement Graph Giraffe projection against the same canonical fixtures.
+- `[ ]` Match semantic port presentation, execution/data edge styling,
+  diagnostics, selection, and source navigation.
+- `[ ]` Compare React Flow and Graph Giraffe outputs and emitted commands.
+- `[ ]` Switch Krunt only after behavior, serialization, and source-mapping
+  parity is proven.
+
+## AI-assisted authoring
+
+### BL-050 — Safe prompt-to-graph authoring
+
+- `[ ]` Define the versioned AI input contract from graph schema, active plugin
+  catalog, property/port schemas, contracts, capabilities, and selected graph
+  context.
+- `[ ]` Accept only schema-constrained graph documents or explicit graph patches.
+- `[ ]` Validate IDs, versions, patch preconditions, structure, types,
+  contracts, and semantics through the ordinary compiler.
+- `[ ]` Present a reviewable diff and apply changes only through editor commands.
+
+### BL-051 — AI graph assistance workflows
+
+- `[ ]` Add graph completion and prompt-to-graph generation.
+- `[ ]` Add subgraph explanation and documentation proposals.
+- `[ ]` Add validation-error fix proposals, refactor proposals, optimization
+  proposals, and node discovery.
+- `[ ]` Test malformed output, nonexistent IDs, stale versions, invalid ports,
+  semantic failures, partial patches, and provider failures.
+- `[ ]` Measure validation pass rate and user acceptance separately without
+  storing sensitive prompts or graphs by default.
+
+Acceptance: AI never compiles, executes, defines semantics, bypasses
+validation, emits trusted source, or silently applies destructive edits.
+
+## Runtime, security, and future platform work
+
+### BL-060 — Sandboxed generated-backend preview
+
+- `[D]` Defer implementation until the compiler and generated project vertical
+  slice is stable.
+- `[ ]` Define separate sandbox boundaries for generated-app preview,
+  graph-preview execution, and plugin execution.
+- `[ ]` Define explicit network, filesystem, database, secret, CPU, memory, and
+  time capabilities with deny-by-default behavior.
+- `[ ]` Add isolation, timeout, resource, logging, and artifact-cleanup tests.
+- `[ ]` Ensure the compiler itself remains side-effect free and never executes
+  graph-provided JavaScript.
+
+### BL-061 — Additional targets
+
+- `[ ]` Add another language backend only after the universal IR contract and
+  TypeScript backend acceptance gate are stable.
+- `[ ]` Add another framework backend through the framework seam without adding
+  framework concepts to the graph model or universal IR.
+- `[ ]` Add target capability negotiation and unsupported-operation diagnostics.
+
+### BL-062 — Additional Backend DSL scope
+
+- `[D]` Defer WebSocket, Queue, GraphQL, RPC, first-class Transaction, and
+  Migration nodes beyond the v1 Backend DSL scope.
+- `[ ]` When promoted, specify contracts, effects, capabilities, lowering,
+  generated runtime behavior, and fixtures before implementation.
+- `[ ]` Revisit multi-DSL composition only after plugin coexistence and semantic
+  ownership rules are explicit.
+
+### BL-063 — Platform future work
+
+- `[D]` Live collaborative editing.
+- `[D]` Distributed/cloud compilation.
+- `[D]` Graph package manager and marketplace.
+- `[D]` Visual debugger and generated-runtime execution profiler.
+- `[D]` Formal verification, broader static analysis, and Language Server
+  Protocol support.
+- `[D]` Graph diff/merge engine and cross-domain graph composition.
+
+## Definition of done for the first shippable Backend DSL
+
+The v1 release is ready only when:
+
+- `[ ]` a representative graph compiles deterministically from canonical
+  document to universal IR, TypeScript IR, and NestJS project;
+- `[ ]` all error-severity diagnostics block lowering and generation and point
+  to stable graph IDs;
+- `[ ]` generated projects are readable, independently runnable, typed, tested,
+  and free of editor/AI runtime dependencies;
+- `[ ]` repeated and insertion-order-varied compilations produce identical
+  diagnostics, IR, paths, archive entries, and file bytes;
+- `[ ]` the editor can edit the same canonical graph through generic catalogs,
+  preserve semantic IDs, display structured diagnostics, and export artifacts;
+- `[ ]` React Flow remains replaceable through the adapter boundary;
+- `[ ]` no arbitrary graph-provided JavaScript executes in compilation or
+  generation;
+- `[ ]` architecture and dependency-direction checks pass for both repositories.

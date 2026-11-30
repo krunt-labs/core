@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "metadata": {
+    "graph_id": 1002,
+    "semantic_version": "backend-v1",
+    "compiler_version": "krunt-test",
+    "plugins": [
+      { "id": "krunt.backend-dsl", "version": "0.5.0" }
+    ]
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "type_id": "backend.http_route",
+      "ports": [
+        { "id": 11, "direction": "OUTPUT", "kind": "EXECUTION", "type_reference": null },
+        { "id": 12, "direction": "OUTPUT", "kind": "DATA", "type_reference": "ANY" }
+      ],
+      "properties": {
+        "method": "POST",
+        "path": "/users",
+        "request_entity": "User"
+      },
+      "annotations": []
+    },
+    {
+      "id": 2,
+      "type_id": "backend.entity",
+      "ports": [],
+      "properties": {
+        "name": "User",
+        "fields": {
+          "id": "Integer",
+        "email": "String"
+        }
+      },
+      "annotations": []
+    },
+    {
+      "id": 3,
+      "type_id": "backend.repository",
+      "ports": [],
+      "properties": {
+        "name": "UserRepository",
+        "entity": "User"
+      },
+      "annotations": []
+    },
+    {
+      "id": 4,
+      "type_id": "backend.try_catch",
+      "ports": [
+        { "id": 41, "direction": "INPUT", "kind": "EXECUTION", "type_reference": null },
+        { "id": 42, "direction": "OUTPUT", "kind": "EXECUTION", "type_reference": null },
+        { "id": 43, "direction": "OUTPUT", "kind": "EXECUTION", "type_reference": null }
+      ],
+      "properties": {},
+      "annotations": []
+    },
+    {
+      "id": 5,
+      "type_id": "backend.query",
+      "ports": [
+        { "id": 51, "direction": "INPUT", "kind": "EXECUTION", "type_reference": null },
+        { "id": 52, "direction": "OUTPUT", "kind": "EXECUTION", "type_reference": null },
+        { "id": 53, "direction": "OUTPUT", "kind": "DATA", "type_reference": "ANY" }
+      ],
+      "properties": {
+        "name": "ListUsers",
+        "repository": "UserRepository",
+        "cardinality": "many"
+      },
+      "annotations": []
+    },
+    {
+      "id": 6,
+      "type_id": "backend.transform",
+      "ports": [
+        { "id": 61, "direction": "INPUT", "kind": "EXECUTION", "type_reference": null },
+        { "id": 62, "direction": "INPUT", "kind": "DATA", "type_reference": "Array<User>" },
+        { "id": 63, "direction": "OUTPUT", "kind": "EXECUTION", "type_reference": null },
+        { "id": 64, "direction": "OUTPUT", "kind": "DATA", "type_reference": "Array<User>" }
+      ],
+      "properties": {},
+      "annotations": []
+    },
+    {
+      "id": 7,
+      "type_id": "backend.success_response",
+      "ports": [
+        { "id": 71, "direction": "INPUT", "kind": "EXECUTION", "type_reference": null },
+        { "id": 72, "direction": "INPUT", "kind": "DATA", "type_reference": "Array<User>" }
+      ],
+      "properties": {
+        "status_code": 200,
+        "body_type": "Array<User>"
+      },
+      "annotations": []
+    },
+    {
+      "id": 8,
+      "type_id": "backend.error_response",
+      "ports": [
+        { "id": 81, "direction": "INPUT", "kind": "EXECUTION", "type_reference": null },
+        { "id": 82, "direction": "INPUT", "kind": "DATA", "type_reference": "ANY" }
+      ],
+      "properties": {
+        "status_code": 500
+      },
+      "annotations": []
+    }
+  ],
+  "edges": [
+    { "id": 101, "from": 11, "to": 41, "kind": "EXECUTION" },
+    { "id": 102, "from": 42, "to": 51, "kind": "EXECUTION" },
+    { "id": 103, "from": 52, "to": 61, "kind": "EXECUTION" },
+    { "id": 104, "from": 63, "to": 71, "kind": "EXECUTION" },
+    { "id": 106, "from": 53, "to": 62, "kind": "DATA" }
+  ],
+  "groups": [],
+  "subgraphs": [],
+  "extensions": {}
+}
