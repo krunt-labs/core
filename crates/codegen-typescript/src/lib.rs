@@ -2809,6 +2809,8 @@ mod tests {
 						node: krunt_ir::IrNodeId(3),
 						index: 0,
 					},
+					kind: krunt_ir::SubgraphBoundaryKind::EXECUTION,
+					type_id: None,
 				}],
 				outputs: vec![krunt_ir::IRSubgraphBoundary {
 					port: krunt_ir::GraphPortId(92),
@@ -2816,6 +2818,8 @@ mod tests {
 						node: krunt_ir::IrNodeId(3),
 						index: 0,
 					},
+					kind: krunt_ir::SubgraphBoundaryKind::EXECUTION,
+					type_id: None,
 				}],
 			})
 			.unwrap();

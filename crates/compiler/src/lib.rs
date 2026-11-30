@@ -11,7 +11,7 @@ use krunt_graph_model::{EdgeKind, GraphDocument, Node, NodeId, PortDirection, Po
 use krunt_ir::{
 	eliminate_unreachable_nodes, fold_constant_control_flow, BuildError, ControlEdge, DataEdge,
 	GraphNodeId, GraphSubgraphId, IRBuilder, IRGraph, IRNode, IROp, IRSubgraph, IRSubgraphBoundary,
-	PortRef, SourceMap, TypeId,
+	PortRef, SourceMap, SubgraphBoundaryKind, TypeId,
 };
 use krunt_plugin_api::{
 	CapabilityId, LoweredOperation, LoweredOperationKind, NodeContract, PluginRegistry,
@@ -159,7 +159,13 @@ pub fn compile(document: &GraphDocument, plugins: &PluginRegistry) -> Compilatio
 				),
 			}
 		}
-		build_ir_subgraphs(document, &port_bindings, &mut builder, &mut diagnostics);
+		build_ir_subgraphs(
+			document,
+			&port_bindings,
+			&inferred_types,
+			&mut builder,
+			&mut diagnostics,
+		);
 	}
 
 	let ir = if diagnostics.has_errors() {
@@ -407,6 +413,28 @@ fn infer_data_types(
 	let mut port_types = BTreeMap::new();
 	for node in document.nodes() {
 		for port in node.ports() {
+			let type_reference = port.type_reference().map(|reference| {
+				let parsed = Type::from_reference(reference.as_str()).unwrap_or_else(|_| {
+					unreachable!("validated graph type references cannot be empty")
+				});
+				replace_open_types(parsed, TypeVariable::new(port.id().as_u64()))
+			});
+			let explicit_any = port
+				.type_reference()
+				.map(|reference| reference.as_str().eq_ignore_ascii_case("ANY"))
+				.unwrap_or(false);
+			port_types.insert(
+				port.id(),
+				GraphPortType {
+					kind: port.kind(),
+					type_reference,
+					explicit_any,
+				},
+			);
+		}
+	}
+	for subgraph in document.subgraphs() {
+		for port in subgraph.ports() {
 			let type_reference = port.type_reference().map(|reference| {
 				let parsed = Type::from_reference(reference.as_str()).unwrap_or_else(|_| {
 					unreachable!("validated graph type references cannot be empty")
@@ -1140,6 +1168,7 @@ fn register_port_bindings(
 fn build_ir_subgraphs(
 	document: &GraphDocument,
 	port_bindings: &BTreeMap<PortId, PortBinding>,
+	inferred_types: &BTreeMap<PortId, Type>,
 	builder: &mut IRBuilder,
 	diagnostics: &mut Diagnostics,
 ) {
@@ -1191,6 +1220,17 @@ fn build_ir_subgraphs(
 				target: PortRef {
 					node: binding.ir_node,
 					index: binding.index,
+				},
+				kind: match source_boundary.kind() {
+					PortKind::EXECUTION => SubgraphBoundaryKind::EXECUTION,
+					PortKind::DATA => SubgraphBoundaryKind::DATA,
+				},
+				type_id: match source_boundary.kind() {
+					PortKind::EXECUTION => None,
+					PortKind::DATA => inferred_types.get(&source_boundary.id()).map(|type_value| {
+						TypeId::new(type_value.to_reference())
+							.expect("inferred subgraph boundary types are canonical")
+					}),
 				},
 			};
 			match source_boundary.direction() {

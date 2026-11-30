@@ -450,6 +450,10 @@ impl SubgraphPort {
 	pub fn kind(&self) -> PortKind {
 		self.kind
 	}
+
+	pub fn type_reference(&self) -> Option<&TypeReference> {
+		self.type_reference.as_ref()
+	}
 }
 
 /// Reusable graph composition with explicit boundary ports.

@@ -1,6 +1,6 @@
 use krunt_backend_dsl::{
-	BackendDslPlugin, HTTP_ROUTE_NODE_TYPE, MERGE_NODE_TYPE, SUBGRAPH_ID_PROPERTY,
-	SUBGRAPH_NODE_TYPE, SUCCESS_RESPONSE_NODE_TYPE, TRY_CATCH_NODE_TYPE,
+	BackendDslPlugin, HTTP_REQUEST_NODE_TYPE, HTTP_ROUTE_NODE_TYPE, MERGE_NODE_TYPE,
+	SUBGRAPH_ID_PROPERTY, SUBGRAPH_NODE_TYPE, SUCCESS_RESPONSE_NODE_TYPE, TRY_CATCH_NODE_TYPE,
 };
 use krunt_compiler::compile;
 use krunt_graph_model::{
@@ -190,4 +190,190 @@ fn compiles_execution_subgraph_and_preserves_invocation_traceability() {
 		GraphElementId::NODE(krunt_ir::GraphNodeId(2))
 	);
 	assert!(matches!(invocation.op, IROp::SUBGRAPH { id } if id.0 == 40));
+}
+
+fn typed_data_subgraph_document(boundary_type: &str) -> krunt_graph_model::GraphDocument {
+	let metadata = GraphMetadata::new(GraphId::new(71).unwrap(), "backend-v1", "krunt-test")
+		.unwrap()
+		.with_plugin(krunt_graph_model::PluginReference::new("krunt.backend-dsl", "0.5.0").unwrap())
+		.unwrap();
+	let route = node(
+		1,
+		HTTP_ROUTE_NODE_TYPE,
+		&[("method", json!("GET")), ("path", json!("/typed-subgraph"))],
+		&[
+			(11, PortDirection::OUTPUT, PortKind::EXECUTION, None),
+			(
+				12,
+				PortDirection::OUTPUT,
+				PortKind::DATA,
+				Some("HttpRequest"),
+			),
+		],
+	);
+	let invocation = node(
+		2,
+		SUBGRAPH_NODE_TYPE,
+		&[(SUBGRAPH_ID_PROPERTY, json!(40))],
+		&[
+			(21, PortDirection::INPUT, PortKind::EXECUTION, None),
+			(22, PortDirection::OUTPUT, PortKind::EXECUTION, None),
+		],
+	);
+	let body = node(
+		3,
+		HTTP_REQUEST_NODE_TYPE,
+		&[
+			("method", json!("GET")),
+			("url", json!("https://example.test")),
+		],
+		&[
+			(31, PortDirection::INPUT, PortKind::EXECUTION, None),
+			(
+				32,
+				PortDirection::INPUT,
+				PortKind::DATA,
+				Some("HttpRequest"),
+			),
+			(33, PortDirection::OUTPUT, PortKind::EXECUTION, None),
+			(34, PortDirection::OUTPUT, PortKind::DATA, Some("ANY")),
+		],
+	);
+	let response = node(
+		4,
+		SUCCESS_RESPONSE_NODE_TYPE,
+		&[("status_code", json!(200))],
+		&[
+			(41, PortDirection::INPUT, PortKind::EXECUTION, None),
+			(42, PortDirection::INPUT, PortKind::DATA, Some("ANY")),
+		],
+	);
+	let mut builder = GraphBuilder::new(metadata);
+	for node in [route, invocation, body, response] {
+		builder.add_node(node).unwrap();
+	}
+	for edge in [
+		Edge::new(
+			EdgeId::new(101).unwrap(),
+			PortId::new(11).unwrap(),
+			PortId::new(21).unwrap(),
+			EdgeKind::EXECUTION,
+		),
+		Edge::new(
+			EdgeId::new(102).unwrap(),
+			PortId::new(22).unwrap(),
+			PortId::new(41).unwrap(),
+			EdgeKind::EXECUTION,
+		),
+		Edge::new(
+			EdgeId::new(103).unwrap(),
+			PortId::new(12).unwrap(),
+			PortId::new(42).unwrap(),
+			EdgeKind::DATA,
+		),
+		Edge::new(
+			EdgeId::new(104).unwrap(),
+			PortId::new(401).unwrap(),
+			PortId::new(31).unwrap(),
+			EdgeKind::EXECUTION,
+		),
+		Edge::new(
+			EdgeId::new(105).unwrap(),
+			PortId::new(33).unwrap(),
+			PortId::new(402).unwrap(),
+			EdgeKind::EXECUTION,
+		),
+		Edge::new(
+			EdgeId::new(106).unwrap(),
+			PortId::new(403).unwrap(),
+			PortId::new(32).unwrap(),
+			EdgeKind::DATA,
+		),
+		Edge::new(
+			EdgeId::new(107).unwrap(),
+			PortId::new(34).unwrap(),
+			PortId::new(404).unwrap(),
+			EdgeKind::DATA,
+		),
+	] {
+		builder.add_edge(edge).unwrap();
+	}
+	builder
+		.add_subgraph(
+			Subgraph::new(
+				SubgraphId::new(40).unwrap(),
+				[NodeId::new(3).unwrap()],
+				[
+					SubgraphPort::new(
+						PortId::new(401).unwrap(),
+						PortDirection::OUTPUT,
+						PortKind::EXECUTION,
+					),
+					SubgraphPort::new(
+						PortId::new(402).unwrap(),
+						PortDirection::INPUT,
+						PortKind::EXECUTION,
+					),
+					SubgraphPort::new(
+						PortId::new(403).unwrap(),
+						PortDirection::OUTPUT,
+						PortKind::DATA,
+					)
+					.with_type_reference(TypeReference::new(boundary_type).unwrap()),
+					SubgraphPort::new(
+						PortId::new(404).unwrap(),
+						PortDirection::INPUT,
+						PortKind::DATA,
+					)
+					.with_type_reference(TypeReference::new(boundary_type).unwrap()),
+				],
+			)
+			.unwrap(),
+		)
+		.unwrap();
+
+	builder.build().unwrap()
+}
+
+#[test]
+fn compiles_typed_subgraph_boundaries_into_traceable_ir_mappings() {
+	let mut registry = PluginRegistry::new();
+	BackendDslPlugin::register(&mut registry).unwrap();
+	let result = compile(&typed_data_subgraph_document("HttpRequest"), &registry);
+	assert!(!result.has_errors(), "{:#?}", result.diagnostics());
+
+	let subgraph = &result.ir().unwrap().subgraphs()[0];
+	assert_eq!(subgraph.inputs().len(), 2);
+	assert_eq!(subgraph.outputs().len(), 2);
+	let data_input = subgraph
+		.inputs()
+		.iter()
+		.find(|boundary| boundary.port.0 == 403)
+		.expect("typed input boundary should be lowered");
+	assert_eq!(data_input.kind, krunt_ir::SubgraphBoundaryKind::DATA);
+	assert_eq!(data_input.type_id.as_ref().unwrap().as_str(), "HttpRequest");
+	let data_output = subgraph
+		.outputs()
+		.iter()
+		.find(|boundary| boundary.port.0 == 404)
+		.expect("typed output boundary should be lowered");
+	assert_eq!(data_output.kind, krunt_ir::SubgraphBoundaryKind::DATA);
+	assert_eq!(
+		data_output.type_id.as_ref().unwrap().as_str(),
+		"HttpRequest"
+	);
+}
+
+#[test]
+fn rejects_mismatched_typed_subgraph_boundary_data() {
+	let mut registry = PluginRegistry::new();
+	BackendDslPlugin::register(&mut registry).unwrap();
+
+	let result = compile(&typed_data_subgraph_document("String"), &registry);
+	assert!(result.has_errors());
+	assert!(result
+		.diagnostics()
+		.as_slice()
+		.iter()
+		.any(|diagnostic| diagnostic.code().as_str() == "TYPE.MISMATCH"));
 }

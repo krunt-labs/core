@@ -3365,6 +3365,16 @@ fn validate_subgraph_boundaries(
 			port.direction() == PortDirection::INPUT && port.kind() == PortKind::EXECUTION
 		})
 		.count();
+	let data_input_boundaries = subgraph
+		.ports()
+		.iter()
+		.filter(|port| port.direction() == PortDirection::OUTPUT && port.kind() == PortKind::DATA)
+		.count();
+	let data_output_boundaries = subgraph
+		.ports()
+		.iter()
+		.filter(|port| port.direction() == PortDirection::INPUT && port.kind() == PortKind::DATA)
+		.count();
 	if input_boundaries != 1 {
 		diagnostics.push(*subgraph_diagnostic(
 			document,
@@ -3385,19 +3395,70 @@ fn validate_subgraph_boundaries(
 			),
 		));
 	}
+	if data_input_boundaries > 1 {
+		diagnostics.push(*subgraph_diagnostic(
+			document,
+			"BACKEND_DSL.SUBGRAPH_DATA_INPUT_BOUNDARY_COUNT",
+			format!(
+				"Subgraph {} supports at most one typed data input boundary.",
+				subgraph.id().as_u64()
+			),
+		));
+	}
+	if data_output_boundaries > 1 {
+		diagnostics.push(*subgraph_diagnostic(
+			document,
+			"BACKEND_DSL.SUBGRAPH_DATA_OUTPUT_BOUNDARY_COUNT",
+			format!(
+				"Subgraph {} supports at most one typed data output boundary.",
+				subgraph.id().as_u64()
+			),
+		));
+	}
 
 	for port in subgraph.ports() {
-		if port.kind() != PortKind::EXECUTION {
+		if port.kind() == PortKind::EXECUTION && port.type_reference().is_some() {
+			diagnostics.push(*subgraph_port_diagnostic(
+				port.id(),
+				"BACKEND_DSL.SUBGRAPH_BOUNDARY_TYPE",
+				"Execution boundaries must not declare a data type.",
+			));
+		}
+		if port.kind() == PortKind::DATA {
+			let Some(type_reference) = port.type_reference() else {
+				diagnostics.push(*subgraph_port_diagnostic(
+					port.id(),
+					"BACKEND_DSL.SUBGRAPH_BOUNDARY_TYPE_MISSING",
+					"Typed data boundaries must declare a type reference.",
+				));
+				continue;
+			};
+			if Type::from_reference(type_reference.as_str()).is_err() {
+				diagnostics.push(*subgraph_port_diagnostic(
+					port.id(),
+					"BACKEND_DSL.SUBGRAPH_BOUNDARY_TYPE_INVALID",
+					"Typed data boundary type references must use a supported graph type.",
+				));
+			}
+		}
+		if port.kind() != PortKind::EXECUTION && port.kind() != PortKind::DATA {
 			diagnostics.push(*subgraph_port_diagnostic(
 				port.id(),
 				"BACKEND_DSL.SUBGRAPH_BOUNDARY_KIND",
-				"Subgraph boundaries must use execution ports in Backend DSL v1.",
+				"Subgraph boundaries must use execution or typed data ports.",
 			));
 			continue;
 		}
 		let matching_edges: Vec<_> = document
 			.edges()
 			.iter()
+			.filter(|edge| {
+				edge.kind()
+					== match port.kind() {
+						PortKind::EXECUTION => EdgeKind::EXECUTION,
+						PortKind::DATA => EdgeKind::DATA,
+					}
+			})
 			.filter(|edge| match port.direction() {
 				PortDirection::OUTPUT => edge.from() == port.id(),
 				PortDirection::INPUT => edge.to() == port.id(),
@@ -3975,7 +4036,8 @@ mod tests {
 		let diagnostics = BackendDslPlugin::new().analyze_graph(&builder.build().unwrap());
 		assert!(diagnostics
 			.iter()
-			.any(|diagnostic| diagnostic.code().as_str() == "BACKEND_DSL.SUBGRAPH_BOUNDARY_KIND"));
+			.any(|diagnostic| diagnostic.code().as_str()
+				== "BACKEND_DSL.SUBGRAPH_BOUNDARY_TYPE_MISSING"));
 		assert!(diagnostics
 			.iter()
 			.any(|diagnostic| diagnostic.code().as_str()

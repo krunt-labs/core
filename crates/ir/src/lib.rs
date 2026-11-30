@@ -206,11 +206,21 @@ pub struct DataEdge {
 	pub to: PortRef,
 }
 
-/// A source subgraph boundary connected to an operation inside its body.
+/// The semantic kind of a reusable subgraph boundary.
+#[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum SubgraphBoundaryKind {
+	EXECUTION,
+	DATA,
+}
+
+/// A source subgraph boundary connected to an operation inside its body.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct IRSubgraphBoundary {
 	pub port: GraphPortId,
 	pub target: PortRef,
+	pub kind: SubgraphBoundaryKind,
+	pub type_id: Option<TypeId>,
 }
 
 /// A reusable, non-recursive executable subgraph definition.
@@ -297,6 +307,7 @@ pub enum BuildError {
 	DuplicateDataEdge(DataEdge),
 	InvalidOutputPort(PortRef),
 	InvalidInputPort(PortRef),
+	MissingSubgraphBoundaryType(GraphPortId),
 	TypeMismatch {
 		from: TypeId,
 		to: TypeId,
@@ -390,6 +401,12 @@ impl IRBuilder {
 					});
 				}
 			}
+			for boundary in &subgraph.inputs {
+				self.validate_subgraph_boundary(boundary)?;
+			}
+			for boundary in &subgraph.outputs {
+				self.validate_subgraph_boundary(boundary)?;
+			}
 		}
 		for edge in &self.control_edges {
 			self.require_node(edge.from.node)?;
@@ -430,6 +447,14 @@ impl IRBuilder {
 
 	fn require_node(&self, id: IrNodeId) -> Result<&IRNode, BuildError> {
 		self.nodes.get(&id).ok_or(BuildError::MissingNode(id))
+	}
+
+	fn validate_subgraph_boundary(&self, boundary: &IRSubgraphBoundary) -> Result<(), BuildError> {
+		self.require_node(boundary.target.node)?;
+		if boundary.kind == SubgraphBoundaryKind::DATA && boundary.type_id.is_none() {
+			return Err(BuildError::MissingSubgraphBoundaryType(boundary.port));
+		}
+		Ok(())
 	}
 }
 
@@ -1316,6 +1341,8 @@ mod tests {
 						node: IrNodeId(1),
 						index: 0,
 					},
+					kind: SubgraphBoundaryKind::EXECUTION,
+					type_id: None,
 				}],
 				outputs: vec![IRSubgraphBoundary {
 					port: GraphPortId(42),
@@ -1323,6 +1350,8 @@ mod tests {
 						node: IrNodeId(1),
 						index: 0,
 					},
+					kind: SubgraphBoundaryKind::EXECUTION,
+					type_id: None,
 				}],
 			})
 			.unwrap();
@@ -1354,6 +1383,35 @@ mod tests {
 				subgraph: GraphSubgraphId(40),
 				node: IrNodeId(99),
 			})
+		);
+	}
+
+	#[test]
+	fn rejects_typed_subgraph_boundaries_without_resolved_types() {
+		let mut builder = IRBuilder::new();
+		builder
+			.add_node(operation("body", 1, 10, &[], &[]))
+			.unwrap();
+		builder
+			.add_subgraph(IRSubgraph {
+				id: GraphSubgraphId(40),
+				nodes: vec![IrNodeId(1)],
+				inputs: vec![IRSubgraphBoundary {
+					port: GraphPortId(41),
+					target: PortRef {
+						node: IrNodeId(1),
+						index: 0,
+					},
+					kind: SubgraphBoundaryKind::DATA,
+					type_id: None,
+				}],
+				outputs: Vec::new(),
+			})
+			.unwrap();
+
+		assert_eq!(
+			builder.build(),
+			Err(BuildError::MissingSubgraphBoundaryType(GraphPortId(41)))
 		);
 	}
 
