@@ -18,4 +18,18 @@ function per HTTP route. Runtime-backed operations receive a deterministic
 `KruntRuntime` adapter and retain source-node traceability in the generated
 comments. Route handlers preserve the declared success or error HTTP status.
 
+## Generated surface
+
+### HTTP routes
+
+- `POST /users` → HTTP 201 (`SUCCESS`)
+
+### Entities
+
+- `User` — 2 generated fields
+
+## Ownership
+
+The graph document remains the source of truth. These generated files are user-owned and may be edited after generation. To regenerate them, compile the validated graph again and replace the generated project deliberately; local edits are not merged automatically.
+
 `src/krunt-runtime.ts` is the generated runtime adapter. Repository providers use a deterministic in-memory store so the generated project can run immediately; replace that provider implementation with the application's database integration before production deployment.

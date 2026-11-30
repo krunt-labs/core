@@ -84,16 +84,16 @@ structured generator diagnostic instead of being silently omitted.
 
 ### BL-003 — Generated-project release gate
 
-- `[ ]` Generate complete golden NestJS projects for route, persistence,
+- `[x]` Generate complete golden NestJS projects for route, persistence,
   effects, control flow, error handling, and cron fixtures.
-- `[ ]` Type-check and format every representative generated project.
-- `[ ]` Run generated tests and smoke-start at least one success and one error
+- `[x]` Type-check and format every representative generated project.
+- `[x]` Run generated tests and smoke-start at least one success and one error
   route.
-- `[ ]` Verify generated projects run without editor, compiler, or AI runtime
+- `[x]` Verify generated projects run without editor, compiler, or AI runtime
   dependencies.
-- `[ ]` Compare repeated compilations byte-for-byte, including file paths,
+- `[x]` Compare repeated compilations byte-for-byte, including file paths,
   archive entries, and file contents.
-- `[ ]` Generate readable README content describing routes, entities, setup,
+- `[x]` Generate readable README content describing routes, entities, setup,
   and ownership/regeneration behavior.
 
 Acceptance: generated output is independently runnable, deterministic, readable,

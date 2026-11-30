@@ -1735,6 +1735,43 @@ function per HTTP route. Runtime-backed operations receive a deterministic
 comments. Route handlers preserve the declared success or error HTTP status.
 "#
 	.to_string();
+	readme.push_str("\n## Generated surface\n\n");
+	if program.routes().is_empty() {
+		readme.push_str("This project does not expose an HTTP route.\n");
+	} else {
+		readme.push_str("### HTTP routes\n\n");
+		for route in program.routes() {
+			readme.push_str("- `");
+			readme.push_str(route.method());
+			readme.push(' ');
+			readme.push_str(route.path());
+			readme.push_str("` → HTTP ");
+			readme.push_str(&route.status_code().to_string());
+			readme.push_str(" (`");
+			readme.push_str(match route.response_kind() {
+				NestJsResponseKind::SUCCESS => "SUCCESS",
+				NestJsResponseKind::ERROR => "ERROR",
+			});
+			readme.push_str("`)\n");
+		}
+	}
+	if !program.entities().is_empty() {
+		readme.push_str("\n### Entities\n\n");
+		for entity in program.entities() {
+			readme.push_str("- `");
+			readme.push_str(entity.name());
+			readme.push_str("` — ");
+			readme.push_str(&entity.fields().len().to_string());
+			readme.push_str(" generated field");
+			if entity.fields().len() != 1 {
+				readme.push('s');
+			}
+			readme.push('\n');
+		}
+	}
+	readme.push_str(
+		"\n## Ownership\n\nThe graph document remains the source of truth. These generated files are user-owned and may be edited after generation. To regenerate them, compile the validated graph again and replace the generated project deliberately; local edits are not merged automatically.\n",
+	);
 	readme.push_str(runtime_note);
 	readme.push_str(cron_note);
 	readme
@@ -3629,6 +3666,149 @@ mod tests {
 		fs::remove_dir_all(&directory).expect("remove generated project typecheck directory");
 	}
 
+	fn assert_generated_project_is_readable_and_independent(
+		project: &GeneratedProject,
+		label: &str,
+	) {
+		for (path, content) in project.files() {
+			assert!(
+				!content.contains('\r'),
+				"generated file uses CRLF: {label}/{path}"
+			);
+			assert!(
+				content.ends_with('\n'),
+				"generated file must end with a newline: {label}/{path}"
+			);
+			assert!(
+				content.lines().all(|line| line.trim_end() == line),
+				"generated file has trailing whitespace: {label}/{path}"
+			);
+			if path.ends_with(".json") {
+				serde_json::from_str::<Value>(content).unwrap_or_else(|error| {
+					panic!("invalid generated JSON {label}/{path}: {error}")
+				});
+			}
+		}
+
+		let package = serde_json::from_str::<Value>(project.file("package.json").unwrap())
+			.expect("generated package manifest should be valid JSON");
+		let dependencies = package
+			.get("dependencies")
+			.and_then(Value::as_object)
+			.expect("generated package manifest should define dependencies");
+		for dependency in dependencies.keys() {
+			let normalized = dependency.to_ascii_lowercase();
+			assert!(
+				!normalized.contains("editor")
+					&& !normalized.contains("compiler")
+					&& !normalized.contains("ai"),
+				"generated runtime dependency leaks a Krunt tooling layer: {label}/{dependency}"
+			);
+		}
+
+		let readme = project.file("README.md").unwrap();
+		for required in [
+			"npm install",
+			"npm run build",
+			"npm test",
+			"npm start",
+			"## Generated surface",
+			"## Ownership",
+		] {
+			assert!(
+				readme.contains(required),
+				"generated README is missing {required:?}: {label}"
+			);
+		}
+		if project
+			.files()
+			.keys()
+			.any(|path| path.starts_with("src/models/"))
+		{
+			assert!(
+				readme.contains("### Entities"),
+				"generated README omits entity documentation: {label}"
+			);
+		}
+	}
+
+	fn assert_generated_project_tests(project: &GeneratedProject, label: &str) {
+		let directory = std::env::temp_dir().join(format!(
+			"krunt-generated-tests-{}-{}",
+			std::process::id(),
+			TYPECHECK_DIRECTORY_COUNTER.fetch_add(1, Ordering::Relaxed)
+		));
+		fs::create_dir_all(&directory).expect("create generated project test directory");
+
+		for (path, content) in project.files() {
+			let file_path = directory.join(path);
+			if let Some(parent) = file_path.parent() {
+				fs::create_dir_all(parent).expect("create generated project test file directory");
+			}
+			fs::write(file_path, content).expect("write generated project test file");
+		}
+		fs::write(directory.join("typecheck-stubs.d.ts"), TYPECHECK_STUBS)
+			.expect("write generated project test type stubs");
+		fs::write(
+			directory.join("tsconfig.release-test.json"),
+			RELEASE_TEST_TSCONFIG,
+		)
+		.expect("write generated project test configuration");
+		write_nestjs_runtime_test_stubs(&directory);
+
+		let tsc = std::env::var("KRUNT_TSC").unwrap_or_else(|_| "tsc".to_string());
+		let compile = Command::new(&tsc)
+			.args(["-p", "tsconfig.release-test.json", "--pretty", "false"])
+			.current_dir(&directory)
+			.output()
+			.unwrap_or_else(|error| {
+				panic!(
+					"generated project test compilation could not start for {label} using {tsc}: {error}. Set KRUNT_TSC to a TypeScript compiler path."
+				)
+			});
+		if !compile.status.success() {
+			let stdout = String::from_utf8_lossy(&compile.stdout);
+			let stderr = String::from_utf8_lossy(&compile.stderr);
+			panic!(
+				"generated project test compilation failed for {label} in {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+				directory.display()
+			);
+		}
+
+		let node = std::env::var("KRUNT_NODE").unwrap_or_else(|_| "node".to_string());
+		let run = Command::new(&node)
+			.args(["--test", "dist-test/test/generated.spec.js"])
+			.current_dir(&directory)
+			.output()
+			.unwrap_or_else(|error| {
+				panic!(
+					"generated project tests could not start for {label} using {node}: {error}. Set KRUNT_NODE to a Node.js path."
+				)
+			});
+		if !run.status.success() {
+			let stdout = String::from_utf8_lossy(&run.stdout);
+			let stderr = String::from_utf8_lossy(&run.stderr);
+			panic!(
+				"generated project tests failed for {label} in {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+				directory.display()
+			);
+		}
+
+		fs::remove_dir_all(&directory).expect("remove generated project test directory");
+	}
+
+	fn write_nestjs_runtime_test_stubs(directory: &Path) {
+		let common = directory.join("node_modules/@nestjs/common");
+		fs::create_dir_all(&common).expect("create NestJS common runtime stub directory");
+		fs::write(common.join("index.js"), NESTJS_COMMON_RUNTIME_STUB)
+			.expect("write NestJS common runtime stub");
+
+		let schedule = directory.join("node_modules/@nestjs/schedule");
+		fs::create_dir_all(&schedule).expect("create NestJS schedule runtime stub directory");
+		fs::write(schedule.join("index.js"), NESTJS_SCHEDULE_RUNTIME_STUB)
+			.expect("write NestJS schedule runtime stub");
+	}
+
 	fn assert_generated_project_runtime_smokes(project: &GeneratedProject, label: &str) {
 		assert_generated_project_runtime_smokes_with_source(project, label, RUNTIME_SMOKE_SOURCE);
 	}
@@ -3655,8 +3835,11 @@ mod tests {
 		}
 		fs::write(directory.join("runtime-smoke.ts"), smoke_source)
 			.expect("write generated project runtime smoke source");
+		fs::write(directory.join("runtime-stubs.d.ts"), TYPECHECK_STUBS)
+			.expect("write generated project runtime type stubs");
 		fs::write(directory.join("tsconfig.runtime.json"), RUNTIME_TSCONFIG)
 			.expect("write generated project runtime configuration");
+		write_nestjs_runtime_test_stubs(&directory);
 
 		let tsc = std::env::var("KRUNT_TSC").unwrap_or_else(|_| "tsc".to_string());
 		let compile = Command::new(&tsc)
@@ -3877,12 +4060,59 @@ declare const process: {
 };
 "#;
 
+	const RELEASE_TEST_TSCONFIG: &str = r#"{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./dist-test",
+    "incremental": false,
+    "types": []
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts", "typecheck-stubs.d.ts"]
+}
+"#;
+
+	const NESTJS_COMMON_RUNTIME_STUB: &str = r#"const decorator = () => () => {};
+exports.Controller = decorator;
+exports.Body = decorator;
+exports.Delete = decorator;
+exports.Get = decorator;
+exports.Head = decorator;
+exports.HttpCode = decorator;
+exports.Options = decorator;
+exports.Patch = decorator;
+exports.Post = decorator;
+exports.Put = decorator;
+exports.Req = decorator;
+exports.Injectable = decorator;
+exports.Module = decorator;
+class HttpException extends Error {
+  constructor(response, status) {
+    super(typeof response === 'string' ? response : JSON.stringify(response));
+    this.response = response;
+    this.status = status;
+  }
+}
+exports.HttpException = HttpException;
+class BadRequestException extends HttpException {
+  constructor(response) {
+    super(response, 400);
+  }
+}
+exports.BadRequestException = BadRequestException;
+"#;
+
+	const NESTJS_SCHEDULE_RUNTIME_STUB: &str = r#"const decorator = () => () => {};
+exports.Cron = decorator;
+exports.ScheduleModule = { forRoot: () => ({}) };
+"#;
+
 	const RUNTIME_TSCONFIG: &str = r#"{
   "compilerOptions": {
     "target": "ES2021",
     "module": "commonjs",
     "strict": true,
     "esModuleInterop": true,
+    "experimentalDecorators": true,
     "skipLibCheck": true,
     "outDir": "dist",
     "types": []
@@ -3892,7 +4122,8 @@ declare const process: {
     "src/krunt-runtime.ts",
     "src/models/**/*.ts",
     "src/repositories/**/*.ts",
-    "runtime-smoke.ts"
+    "runtime-smoke.ts",
+    "runtime-stubs.d.ts"
   ]
 }
 "#;
@@ -3912,6 +4143,38 @@ async function main(): Promise<void> {
   const stored = await runtime.storageRead('smoke');
   if (value !== stored) {
     throw new Error('expected generated storage effects to round-trip');
+  }
+}
+
+void main().catch((error: unknown) => {
+  console.error(error);
+  throw error;
+});
+"#;
+
+	const SUCCESS_ROUTE_RUNTIME_SMOKE_SOURCE: &str = r#"import { AppController } from './src/app.controller';
+
+async function main(): Promise<void> {
+  const result = await new AppController().handle_1(undefined);
+  void result;
+}
+
+void main().catch((error: unknown) => {
+  console.error(error);
+  throw error;
+});
+"#;
+
+	const ERROR_ROUTE_RUNTIME_SMOKE_SOURCE: &str = r#"import { AppController } from './src/app.controller';
+
+async function main(): Promise<void> {
+  try {
+    await new AppController().handle_1(undefined);
+    throw new Error('expected the generated error route to throw');
+  } catch (error) {
+    if ((error as { status?: unknown }).status !== 422) {
+      throw error;
+    }
   }
 }
 
@@ -4758,6 +5021,73 @@ void main().catch((error: unknown) => {
 
 		let persistence = NestJsBackend::generate_project(&persistence_program()).unwrap();
 		assert_generated_project_typechecks(&persistence, "typed-request");
+	}
+
+	#[test]
+	fn generated_project_release_matrix_passes_the_independent_quality_gate() {
+		let fixtures = [
+			("route", backend_dsl_program()),
+			("persistence", persistence_program()),
+			("effects", backend_dsl_effect_program()),
+			("control", backend_dsl_structured_control_program()),
+			("error", backend_dsl_error_program()),
+			("cron", cron_program()),
+		];
+
+		for (label, program) in fixtures {
+			let project = NestJsBackend::generate_project(&program).unwrap();
+			let regenerated = NestJsBackend::generate_project(&program).unwrap();
+			assert_eq!(project, regenerated, "file contents changed: {label}");
+			assert_eq!(
+				project.zip_archive().unwrap(),
+				regenerated.zip_archive().unwrap(),
+				"archive bytes changed: {label}"
+			);
+
+			for path in [
+				"README.md",
+				"package.json",
+				"src/app.controller.ts",
+				"src/app.module.ts",
+				"src/generated.ts",
+				"src/main.ts",
+				"test/generated.spec.ts",
+				"tsconfig.build.json",
+				"tsconfig.json",
+				"tsconfig.test.json",
+			] {
+				assert!(
+					project.file(path).is_some(),
+					"complete generated project is missing {label}/{path}"
+				);
+			}
+			if label == "cron" {
+				assert!(project.file("src/app.scheduler.ts").is_some());
+			}
+			if label == "persistence" {
+				assert!(project.file("src/models/User.model.ts").is_some());
+				assert!(project
+					.file("src/repositories/UserRepositoryRepository.repository.ts")
+					.is_some());
+			}
+
+			assert_generated_project_is_readable_and_independent(&project, label);
+			assert_generated_project_typechecks(&project, label);
+			assert_generated_project_tests(&project, label);
+		}
+
+		let success = NestJsBackend::generate_project(&backend_dsl_program()).unwrap();
+		assert_generated_project_runtime_smokes_with_source(
+			&success,
+			"release-success-route",
+			SUCCESS_ROUTE_RUNTIME_SMOKE_SOURCE,
+		);
+		let error = NestJsBackend::generate_project(&backend_dsl_error_program()).unwrap();
+		assert_generated_project_runtime_smokes_with_source(
+			&error,
+			"release-error-route",
+			ERROR_ROUTE_RUNTIME_SMOKE_SOURCE,
+		);
 	}
 
 	#[test]
