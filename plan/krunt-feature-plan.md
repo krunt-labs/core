@@ -57,7 +57,7 @@ The first structural graph-model slice now exists in
 - [x] Validate references, directions, edge kinds, duplicate IDs, and schema
       versions.
 - [x] Serialize and parse canonical graph documents deterministically.
-- [ ] Add migrations and connect structural documents to compiler lowering.
+- [x] Add migrations and connect structural documents to compiler lowering.
 
 **Exit criteria:** valid documents round-trip deterministically; malformed
 documents return structured diagnostics without panics.

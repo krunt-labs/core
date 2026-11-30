@@ -1,0 +1,27 @@
+{
+  "schema_version": 0,
+  "metadata": {
+    "graph_id": 7,
+    "semantic_version": "backend-v1",
+    "compiler_version": "krunt-legacy"
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "type_id": "backend.http_route",
+      "ports": [
+        {
+          "id": 11,
+          "direction": "OUTPUT",
+          "kind": "EXECUTION"
+        }
+      ]
+    }
+  ],
+  "extensions": {
+    "com.example.legacy-layout": {
+      "x": 120,
+      "y": 80
+    }
+  }
+}

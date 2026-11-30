@@ -118,12 +118,12 @@ to the originating graph element without parsing diagnostic prose.
 
 ### BL-010 — Graph schema migrations
 
-- `[ ]` Implement versioned graph-document migrations in the Rust graph model.
-- `[ ]` Preserve unknown namespaced extensions where safe and reject
+- `[x]` Implement versioned graph-document migrations in the Rust graph model.
+- `[x]` Preserve unknown namespaced extensions where safe and reject
   unsupported/future versions with structured diagnostics.
-- `[ ]` Add old-version fixtures, migration tests, deterministic post-migration
+- `[x]` Add old-version fixtures, migration tests, deterministic post-migration
   serialization tests, and editor migration messaging.
-- `[ ]` Connect migration handling to compiler bridge requests and editor open/
+- `[x]` Connect migration handling to compiler bridge requests and editor open/
   save workflows.
 
 Acceptance: supported older documents migrate deterministically; unsupported

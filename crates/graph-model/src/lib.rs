@@ -5,7 +5,7 @@
 //! Backend semantics belong to semantic plugins above this layer.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -507,6 +507,7 @@ pub struct GraphDocument {
 
 impl GraphDocument {
 	pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+	pub const LEGACY_SCHEMA_VERSION: u32 = 0;
 
 	pub fn schema_version(&self) -> u32 {
 		self.schema_version
@@ -541,7 +542,17 @@ impl GraphDocument {
 	}
 
 	pub fn from_json(input: &str) -> Result<Self, DocumentError> {
-		let wire: GraphDocumentWire = serde_json::from_str(input)
+		Ok(Self::from_json_with_migrations(input)?.document)
+	}
+
+	/// Parse a graph document and report any schema migrations applied before
+	/// structural validation. The returned document is always at the current
+	/// schema version.
+	pub fn from_json_with_migrations(input: &str) -> Result<GraphDocumentLoad, DocumentError> {
+		let value: Value = serde_json::from_str(input)
+			.map_err(|error| DocumentError::INVALID_JSON(error.to_string()))?;
+		let (value, migrations) = migrate_document(value)?;
+		let wire: GraphDocumentWire = serde_json::from_value(value)
 			.map_err(|error| DocumentError::INVALID_JSON(error.to_string()))?;
 		let mut builder = GraphBuilder::with_schema_version(wire.schema_version, wire.metadata);
 		for node in wire.nodes {
@@ -559,8 +570,143 @@ impl GraphDocument {
 		for (namespace, value) in wire.extensions {
 			builder.add_extension(namespace, value)?;
 		}
-		builder.build()
+		Ok(GraphDocumentLoad {
+			document: builder.build()?,
+			migrations,
+		})
 	}
+}
+
+/// A schema step applied while loading a graph document.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct GraphMigration {
+	from_schema_version: u32,
+	to_schema_version: u32,
+}
+
+impl GraphMigration {
+	pub const fn from_schema_version(self) -> u32 {
+		self.from_schema_version
+	}
+
+	pub const fn to_schema_version(self) -> u32 {
+		self.to_schema_version
+	}
+}
+
+/// A validated graph document together with the schema steps used to load it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GraphDocumentLoad {
+	document: GraphDocument,
+	migrations: Vec<GraphMigration>,
+}
+
+impl GraphDocumentLoad {
+	pub fn document(&self) -> &GraphDocument {
+		&self.document
+	}
+
+	pub fn migrations(&self) -> &[GraphMigration] {
+		&self.migrations
+	}
+
+	pub fn into_parts(self) -> (GraphDocument, Vec<GraphMigration>) {
+		(self.document, self.migrations)
+	}
+}
+
+fn migrate_document(mut value: Value) -> Result<(Value, Vec<GraphMigration>), DocumentError> {
+	let object = value.as_object_mut().ok_or_else(|| {
+		DocumentError::INVALID_JSON("graph document must be a JSON object".to_string())
+	})?;
+	let schema_version = object
+		.get("schema_version")
+		.ok_or(DocumentError::MISSING_SCHEMA_VERSION)?
+		.as_u64()
+		.ok_or_else(|| {
+			DocumentError::INVALID_JSON("schema_version must be an integer".to_string())
+		})?;
+	let schema_version = u32::try_from(schema_version).map_err(|_| {
+		DocumentError::INVALID_JSON(
+			"schema_version is outside the supported integer range".to_string(),
+		)
+	})?;
+
+	match schema_version {
+		GraphDocument::CURRENT_SCHEMA_VERSION => Ok((value, Vec::new())),
+		GraphDocument::LEGACY_SCHEMA_VERSION => {
+			migrate_v0_to_v1(object);
+			Ok((
+				value,
+				vec![GraphMigration {
+					from_schema_version: GraphDocument::LEGACY_SCHEMA_VERSION,
+					to_schema_version: GraphDocument::CURRENT_SCHEMA_VERSION,
+				}],
+			))
+		}
+		found => Err(DocumentError::UNSUPPORTED_SCHEMA_VERSION {
+			found,
+			current: GraphDocument::CURRENT_SCHEMA_VERSION,
+		}),
+	}
+}
+
+fn migrate_v0_to_v1(document: &mut Map<String, Value>) {
+	document.insert(
+		"schema_version".to_string(),
+		Value::from(GraphDocument::CURRENT_SCHEMA_VERSION),
+	);
+	insert_default_array(document, "nodes");
+	insert_default_array(document, "edges");
+	insert_default_array(document, "groups");
+	insert_default_array(document, "subgraphs");
+	insert_default_object(document, "extensions");
+
+	if let Some(metadata) = document.get_mut("metadata").and_then(Value::as_object_mut) {
+		insert_default_array(metadata, "plugins");
+	}
+	if let Some(nodes) = document.get_mut("nodes").and_then(Value::as_array_mut) {
+		for node in nodes {
+			if let Some(node) = node.as_object_mut() {
+				insert_default_array(node, "annotations");
+				insert_default_object(node, "properties");
+				if let Some(ports) = node.get_mut("ports").and_then(Value::as_array_mut) {
+					for port in ports {
+						if let Some(port) = port.as_object_mut() {
+							port.entry("type_reference".to_string())
+								.or_insert(Value::Null);
+						}
+					}
+				}
+			}
+		}
+	}
+	if let Some(subgraphs) = document.get_mut("subgraphs").and_then(Value::as_array_mut) {
+		for subgraph in subgraphs {
+			if let Some(subgraph) = subgraph.as_object_mut() {
+				if let Some(ports) = subgraph.get_mut("ports").and_then(Value::as_array_mut) {
+					for port in ports {
+						if let Some(port) = port.as_object_mut() {
+							port.entry("type_reference".to_string())
+								.or_insert(Value::Null);
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+fn insert_default_array(object: &mut Map<String, Value>, key: &str) {
+	object
+		.entry(key.to_string())
+		.or_insert_with(|| Value::Array(Vec::new()));
+}
+
+fn insert_default_object(object: &mut Map<String, Value>, key: &str) {
+	object
+		.entry(key.to_string())
+		.or_insert_with(|| Value::Object(Map::new()));
 }
 
 #[derive(Deserialize)]
@@ -917,6 +1063,7 @@ pub enum DocumentError {
 	DUPLICATE_ANNOTATION(String),
 	DUPLICATE_EXTENSION(String),
 	MISSING_METADATA,
+	MISSING_SCHEMA_VERSION,
 	MISSING_NODE(NodeId),
 	MISSING_PORT(PortId),
 	MISSING_GROUP_NODE {

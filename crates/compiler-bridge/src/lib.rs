@@ -9,7 +9,7 @@ use krunt_diagnostics::{
 	CompilerStage, Diagnostic, DiagnosticCode, Diagnostics, GraphElementId, Severity,
 };
 use krunt_framework_backend::{GeneratedSourceRegion, SourceElementKind, SourceElementReference};
-use krunt_graph_model::{GraphDocument, GraphId};
+use krunt_graph_model::{DocumentError, GraphDocument, GraphId, GraphMigration};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error;
@@ -61,6 +61,7 @@ struct WireTarget {
 struct WireResponse {
 	protocol_version: u32,
 	request_id: String,
+	migrations: Vec<WireMigration>,
 	diagnostics: Vec<WireDiagnostic>,
 	artifact: Option<WireArtifact>,
 }
@@ -111,6 +112,12 @@ struct WireDiagnostic {
 	primary: WireElement,
 	related: Vec<WireRelatedElement>,
 	help: Option<WireHelp>,
+}
+
+#[derive(Serialize)]
+struct WireMigration {
+	from_schema_version: u32,
+	to_schema_version: u32,
 }
 
 #[derive(Serialize)]
@@ -173,14 +180,15 @@ pub fn handle_json(input: &str) -> Result<String, BridgeError> {
 	let graph_id = graph_id_from_value(&document_value);
 	let document_json = serde_json::to_string(&document_value)
 		.map_err(|error| BridgeError::SERIALIZATION(error.to_string()))?;
-	let document = match GraphDocument::from_json(&document_json) {
+	let loaded_document = match GraphDocument::from_json_with_migrations(&document_json) {
 		Ok(document) => document,
 		Err(error) => {
 			return response_json(WireResponse {
 				protocol_version: PROTOCOL_VERSION,
 				request_id: request.request_id,
+				migrations: Vec::new(),
 				diagnostics: vec![bridge_diagnostic(
-					"GRAPH.INVALID_DOCUMENT",
+					graph_document_error_code(&error),
 					Severity::ERROR,
 					CompilerStage::STRUCTURAL_VALIDATION,
 					format!("graph document is invalid: {error}"),
@@ -190,11 +198,18 @@ pub fn handle_json(input: &str) -> Result<String, BridgeError> {
 			});
 		}
 	};
+	let migrations = loaded_document
+		.migrations()
+		.iter()
+		.map(wire_migration)
+		.collect();
+	let document = loaded_document.document();
 
 	let Some(target) = target_from_wire(&target) else {
 		return response_json(WireResponse {
 			protocol_version: PROTOCOL_VERSION,
 			request_id: request.request_id,
+			migrations,
 			diagnostics: vec![bridge_diagnostic(
 				"TARGET.UNSUPPORTED",
 				Severity::ERROR,
@@ -215,12 +230,18 @@ pub fn handle_json(input: &str) -> Result<String, BridgeError> {
 		WireOperation::VALIDATE => WireResponse {
 			protocol_version: PROTOCOL_VERSION,
 			request_id: request.request_id,
+			migrations,
 			diagnostics: wire_diagnostics(pipeline.validate(&document)),
 			artifact: None,
 		},
-		WireOperation::COMPILE => {
-			compile_response(&pipeline, &document, target, request.request_id, graph_id)
-		}
+		WireOperation::COMPILE => compile_response(
+			&pipeline,
+			&document,
+			target,
+			request.request_id,
+			graph_id,
+			migrations,
+		),
 	};
 	response_json(response)
 }
@@ -251,6 +272,7 @@ fn compile_response(
 	target: CompilationTarget,
 	request_id: String,
 	graph_id: u64,
+	migrations: Vec<WireMigration>,
 ) -> WireResponse {
 	match pipeline.compile(document, target) {
 		Ok(artifact) => {
@@ -260,6 +282,7 @@ fn compile_response(
 					return WireResponse {
 						protocol_version: PROTOCOL_VERSION,
 						request_id,
+						migrations,
 						diagnostics: vec![bridge_diagnostic(
 							"COMPILER.ARCHIVE_EXPORT_FAILED",
 							Severity::ERROR,
@@ -274,6 +297,7 @@ fn compile_response(
 			WireResponse {
 				protocol_version: PROTOCOL_VERSION,
 				request_id,
+				migrations,
 				diagnostics: Vec::new(),
 				artifact: Some(WireArtifact {
 					target: WireTarget {
@@ -302,12 +326,14 @@ fn compile_response(
 		Err(CompilationError::DIAGNOSTICS(diagnostics)) => WireResponse {
 			protocol_version: PROTOCOL_VERSION,
 			request_id,
+			migrations,
 			diagnostics: wire_diagnostics(diagnostics),
 			artifact: None,
 		},
 		Err(CompilationError::TYPESCRIPT_LOWERING(error)) => WireResponse {
 			protocol_version: PROTOCOL_VERSION,
 			request_id,
+			migrations,
 			diagnostics: vec![bridge_diagnostic(
 				"LOWERING.TARGET_FAILURE",
 				Severity::ERROR,
@@ -320,6 +346,7 @@ fn compile_response(
 		Err(CompilationError::NESTJS_GENERATION(error)) => WireResponse {
 			protocol_version: PROTOCOL_VERSION,
 			request_id,
+			migrations,
 			diagnostics: vec![bridge_diagnostic(
 				"CODE_GENERATION.TARGET_FAILURE",
 				Severity::ERROR,
@@ -332,6 +359,7 @@ fn compile_response(
 		Err(CompilationError::UNSUPPORTED_TARGET(_)) => WireResponse {
 			protocol_version: PROTOCOL_VERSION,
 			request_id,
+			migrations,
 			diagnostics: vec![bridge_diagnostic(
 				"TARGET.UNSUPPORTED",
 				Severity::ERROR,
@@ -341,6 +369,21 @@ fn compile_response(
 			)],
 			artifact: None,
 		},
+	}
+}
+
+fn wire_migration(migration: &GraphMigration) -> WireMigration {
+	WireMigration {
+		from_schema_version: migration.from_schema_version(),
+		to_schema_version: migration.to_schema_version(),
+	}
+}
+
+fn graph_document_error_code(error: &DocumentError) -> &'static str {
+	match error {
+		DocumentError::UNSUPPORTED_SCHEMA_VERSION { .. } => "GRAPH.UNSUPPORTED_SCHEMA_VERSION",
+		DocumentError::MISSING_SCHEMA_VERSION => "GRAPH.MISSING_SCHEMA_VERSION",
+		_ => "GRAPH.INVALID_DOCUMENT",
 	}
 }
 
@@ -598,8 +641,53 @@ mod tests {
 		invalid["schema_version"] = json!(99);
 		let response: Value =
 			serde_json::from_str(&handle_json(&request("VALIDATE", invalid)).unwrap()).unwrap();
-		assert_eq!(response["diagnostics"][0]["code"], "GRAPH.INVALID_DOCUMENT");
+		assert_eq!(
+			response["diagnostics"][0]["code"],
+			"GRAPH.UNSUPPORTED_SCHEMA_VERSION"
+		);
 		assert_eq!(response["diagnostics"][0]["stage"], "STRUCTURAL_VALIDATION");
+		assert_eq!(response["artifact"], Value::Null);
+	}
+
+	#[test]
+	fn migrates_legacy_graph_documents_and_reports_the_migration() {
+		let mut legacy = document(true);
+		legacy["schema_version"] = json!(0);
+		legacy["metadata"]
+			.as_object_mut()
+			.unwrap()
+			.remove("plugins");
+		legacy["nodes"]
+			.as_array_mut()
+			.unwrap()
+			.iter_mut()
+			.for_each(|node| {
+				node.as_object_mut().unwrap().remove("properties");
+				node.as_object_mut().unwrap().remove("annotations");
+			});
+
+		let response: Value =
+			serde_json::from_str(&handle_json(&request("VALIDATE", legacy)).unwrap()).unwrap();
+		assert_eq!(response["migrations"][0]["from_schema_version"], 0);
+		assert_eq!(response["migrations"][0]["to_schema_version"], 1);
+		assert!(response["diagnostics"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|diagnostic| diagnostic["code"] != "GRAPH.INVALID_DOCUMENT"));
+	}
+
+	#[test]
+	fn returns_a_structured_diagnostic_for_future_graph_versions() {
+		let mut future = document(true);
+		future["schema_version"] = json!(99);
+
+		let response: Value =
+			serde_json::from_str(&handle_json(&request("VALIDATE", future)).unwrap()).unwrap();
+		assert_eq!(
+			response["diagnostics"][0]["code"],
+			"GRAPH.UNSUPPORTED_SCHEMA_VERSION"
+		);
 		assert_eq!(response["artifact"], Value::Null);
 	}
 
