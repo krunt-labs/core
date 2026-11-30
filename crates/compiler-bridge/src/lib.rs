@@ -8,6 +8,7 @@ use krunt_compiler_pipeline::{CompilationError, CompilationTarget, CompilerPipel
 use krunt_diagnostics::{
 	CompilerStage, Diagnostic, DiagnosticCode, Diagnostics, GraphElementId, Severity,
 };
+use krunt_framework_backend::{GeneratedSourceRegion, SourceElementKind, SourceElementReference};
 use krunt_graph_model::{GraphDocument, GraphId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -116,6 +117,7 @@ struct WireDiagnostic {
 struct WireArtifact {
 	target: WireTarget,
 	files: Vec<WireFile>,
+	traceability: Vec<WireTraceRegion>,
 	archive_base64: String,
 }
 
@@ -123,6 +125,23 @@ struct WireArtifact {
 struct WireFile {
 	path: String,
 	content: String,
+}
+
+#[derive(Serialize)]
+struct WireTraceRegion {
+	path: String,
+	start_line: u32,
+	start_column: u32,
+	end_line: u32,
+	end_column: u32,
+	source: WireSourceElement,
+	related: Vec<WireSourceElement>,
+}
+
+#[derive(Serialize)]
+struct WireSourceElement {
+	kind: &'static str,
+	id: u64,
 }
 
 /// Handle one versioned JSON request and return one versioned JSON response.
@@ -270,6 +289,12 @@ fn compile_response(
 							content: content.clone(),
 						})
 						.collect(),
+					traceability: artifact
+						.project()
+						.traceability()
+						.iter()
+						.map(wire_trace_region)
+						.collect(),
 					archive_base64: base64_encode(&archive),
 				}),
 			}
@@ -316,6 +341,33 @@ fn compile_response(
 			)],
 			artifact: None,
 		},
+	}
+}
+
+fn wire_trace_region(region: &GeneratedSourceRegion) -> WireTraceRegion {
+	WireTraceRegion {
+		path: region.path.clone(),
+		start_line: region.start_line,
+		start_column: region.start_column,
+		end_line: region.end_line,
+		end_column: region.end_column,
+		source: wire_source_element(&region.source),
+		related: region.related.iter().map(wire_source_element).collect(),
+	}
+}
+
+fn wire_source_element(element: &SourceElementReference) -> WireSourceElement {
+	let kind = match element.kind {
+		SourceElementKind::GRAPH => "GRAPH",
+		SourceElementKind::NODE => "NODE",
+		SourceElementKind::PORT => "PORT",
+		SourceElementKind::EDGE => "EDGE",
+		SourceElementKind::GROUP => "GROUP",
+		SourceElementKind::SUBGRAPH => "SUBGRAPH",
+	};
+	WireSourceElement {
+		kind,
+		id: element.id,
 	}
 }
 
@@ -509,6 +561,15 @@ mod tests {
 			.unwrap()
 			.iter()
 			.any(|file| { file["path"] == "src/app.controller.ts" }));
+		assert!(response["artifact"]["traceability"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|region| {
+				region["path"] == "src/app.controller.ts"
+					&& region["source"]["kind"] == "NODE"
+					&& region["source"]["id"] == 1
+			}));
 		assert!(!response["artifact"]["archive_base64"]
 			.as_str()
 			.unwrap()

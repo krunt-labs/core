@@ -4,3 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Pluggable framework-backend contracts and generated project output for Krunt"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

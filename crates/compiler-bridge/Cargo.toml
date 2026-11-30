@@ -8,6 +8,7 @@ description = "Versioned JSON bridge between Krunt compiler adapters and clients
 [dependencies]
 krunt-compiler-pipeline = { path = "../compiler-pipeline" }
 krunt-diagnostics = { path = "../diagnostics" }
+krunt-framework-backend = { path = "../framework-backend" }
 krunt-graph-model = { path = "../graph-model" }
 krunt-plugin-api = { path = "../plugin-api" }
 serde = { version = "1", features = ["derive"] }

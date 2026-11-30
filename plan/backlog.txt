@@ -101,14 +101,14 @@ and passes the release quality gate.
 
 ### BL-004 — End-to-end source traceability
 
-- `[ ]` Define the source-map contract for graph nodes, ports, and edges across
+- `[x]` Define the source-map contract for graph nodes, ports, and edges across
   universal IR, TypeScript IR, NestJS program data, generated files, and
   generated line/region metadata.
-- `[ ]` Expose traceability in compiler responses and generated artifact
+- `[x]` Expose traceability in compiler responses and generated artifact
   manifests.
-- `[ ]` Add editor navigation from a diagnostic or generated-file reference
+- `[x]` Add editor navigation from a diagnostic or generated-file reference
   back to the graph element.
-- `[ ]` Define the future runtime stack-trace mapping contract without making
+- `[x]` Define the future runtime stack-trace mapping contract without making
   runtime execution part of compilation.
 
 Acceptance: a user can follow a compiler or generated-artifact reference back

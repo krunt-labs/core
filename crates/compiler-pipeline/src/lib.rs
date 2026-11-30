@@ -81,6 +81,10 @@ impl CompilationArtifact {
 	pub fn zip_archive(&self) -> Result<Vec<u8>, ArchiveError> {
 		self.project.zip_archive()
 	}
+
+	pub fn traceability(&self) -> &[krunt_framework_backend::GeneratedSourceRegion] {
+		self.project.traceability()
+	}
 }
 
 /// Errors raised by the public compilation pipeline.
@@ -328,6 +332,10 @@ mod tests {
 		assert_eq!(first.target(), CompilationTarget::TYPESCRIPT_NESTJS);
 		assert!(first.project().file("src/generated.ts").is_some());
 		assert!(first.project().file("src/app.controller.ts").is_some());
+		assert!(first
+			.traceability()
+			.iter()
+			.any(|region| region.path == "src/app.controller.ts"));
 		assert_eq!(first.zip_archive().unwrap(), second.zip_archive().unwrap());
 	}
 

@@ -9,7 +9,10 @@ use krunt_codegen_typescript::{
 	TypeScriptFunction, TypeScriptOperation, TypeScriptOperationKind, TypeScriptProgram,
 	TypeScriptRenderError, TypeScriptSourceRenderer, TypeScriptType,
 };
-use krunt_framework_backend::{FrameworkBackend, GeneratedProject, ProjectError};
+use krunt_framework_backend::{
+	FrameworkBackend, GeneratedProject, GeneratedSourceRegion, ProjectError, SourceElementKind,
+	SourceElementReference,
+};
 use krunt_ir::GraphElementId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -366,7 +369,9 @@ impl FrameworkBackend for NestJsBackend {
 			files.push((format!("src/{path}"), content));
 		}
 		files.extend(static_project_files(&framework_program));
-		GeneratedProject::try_new(files).map_err(NestJsGenerationError::PROJECT)
+		let traceability = generated_traceability(&files)?;
+		GeneratedProject::try_new_with_traceability(files, traceability)
+			.map_err(NestJsGenerationError::PROJECT)
 	}
 }
 
@@ -392,6 +397,9 @@ pub enum NestJsGenerationError {
 	},
 	UNSUPPORTED_RESPONSE_KIND {
 		kind: String,
+	},
+	INVALID_TRACEABILITY_MARKER {
+		marker: String,
 	},
 	TYPESCRIPT_RENDER(TypeScriptRenderError),
 	PROJECT(ProjectError),
@@ -425,6 +433,9 @@ impl fmt::Display for NestJsGenerationError {
 					f,
 					"unsupported response kind '{kind}' in TypeScript program"
 				)
+			}
+			Self::INVALID_TRACEABILITY_MARKER { marker } => {
+				write!(f, "invalid generated source marker '{marker}'")
 			}
 			Self::TYPESCRIPT_RENDER(error) => write!(f, "TypeScript rendering failed: {error}"),
 			Self::PROJECT(error) => write!(f, "generated project is invalid: {error}"),
@@ -1168,6 +1179,82 @@ fn graph_element_marker(element: &GraphElementId) -> String {
 		GraphElementId::PORT(id) => format!("port:{}", id.0),
 		GraphElementId::EDGE(id) => format!("edge:{}", id.0),
 	}
+}
+
+fn generated_traceability(
+	files: &[(String, String)],
+) -> Result<Vec<GeneratedSourceRegion>, NestJsGenerationError> {
+	let mut regions = Vec::new();
+	for (path, content) in files {
+		for (line_index, line) in content.lines().enumerate() {
+			let Some(marker_start) = line.find("// krunt:source=") else {
+				continue;
+			};
+			let marker = &line[marker_start + "// krunt:source=".len()..];
+			let (source, related) = parse_generated_source_marker(marker).ok_or_else(|| {
+				NestJsGenerationError::INVALID_TRACEABILITY_MARKER {
+					marker: marker.to_string(),
+				}
+			})?;
+			let line_number = u32::try_from(line_index + 1).map_err(|_| {
+				NestJsGenerationError::INVALID_TRACEABILITY_MARKER {
+					marker: marker.to_string(),
+				}
+			})?;
+			let start_column = u32::try_from(marker_start + 1).map_err(|_| {
+				NestJsGenerationError::INVALID_TRACEABILITY_MARKER {
+					marker: marker.to_string(),
+				}
+			})?;
+			let end_column = u32::try_from(line.len() + 1).map_err(|_| {
+				NestJsGenerationError::INVALID_TRACEABILITY_MARKER {
+					marker: marker.to_string(),
+				}
+			})?;
+			regions.push(GeneratedSourceRegion {
+				path: path.clone(),
+				start_line: line_number,
+				start_column,
+				end_line: line_number,
+				end_column,
+				source,
+				related,
+			});
+		}
+	}
+	Ok(regions)
+}
+
+fn parse_generated_source_marker(
+	marker: &str,
+) -> Option<(SourceElementReference, Vec<SourceElementReference>)> {
+	let mut sections = marker.splitn(2, ";related=");
+	let source = parse_source_element(sections.next()?)?;
+	let related = match sections.next() {
+		Some(values) => values
+			.split(',')
+			.map(parse_source_element)
+			.collect::<Option<Vec<_>>>()?,
+		None => Vec::new(),
+	};
+	Some((source, related))
+}
+
+fn parse_source_element(value: &str) -> Option<SourceElementReference> {
+	let (kind, id) = value.split_once(':')?;
+	let kind = match kind {
+		"graph" => SourceElementKind::GRAPH,
+		"node" => SourceElementKind::NODE,
+		"port" => SourceElementKind::PORT,
+		"edge" => SourceElementKind::EDGE,
+		"group" => SourceElementKind::GROUP,
+		"subgraph" => SourceElementKind::SUBGRAPH,
+		_ => return None,
+	};
+	Some(SourceElementReference {
+		kind,
+		id: id.parse().ok()?,
+	})
 }
 
 fn entity_model(entity: &NestJsEntity) -> String {
@@ -4368,6 +4455,17 @@ void main().catch((error: unknown) => {
 			.unwrap()
 			.contains("krunt:source=node:10"));
 		assert!(first.file("package.json").unwrap().contains("@nestjs/core"));
+		let trace = first
+			.traceability()
+			.iter()
+			.find(|region| {
+				region.path == "src/generated.ts"
+					&& region.source.kind == SourceElementKind::NODE
+					&& region.source.id == 10
+			})
+			.expect("generated source marker should be exposed in the artifact manifest");
+		assert_eq!(trace.start_line, trace.end_line);
+		assert!(trace.end_column > trace.start_column);
 	}
 
 	#[test]

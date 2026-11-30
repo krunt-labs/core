@@ -77,6 +77,7 @@ version = "0.1.0"
 dependencies = [
  "krunt-compiler-pipeline",
  "krunt-diagnostics",
+ "krunt-framework-backend",
  "krunt-graph-model",
  "krunt-plugin-api",
  "serde",
@@ -119,6 +120,9 @@ dependencies = [
 [[package]]
 name = "krunt-framework-backend"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "krunt-graph-model"

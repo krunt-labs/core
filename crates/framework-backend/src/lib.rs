@@ -4,19 +4,65 @@
 //! and framework-specific adapters. They consume a language IR and return
 //! deterministic user-owned files.
 
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+
+/// Graph-source element kinds carried through compiler and generated-artifact
+/// traceability. Coordinates are deliberately independent of any editor.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum SourceElementKind {
+	GRAPH,
+	NODE,
+	PORT,
+	EDGE,
+	GROUP,
+	SUBGRAPH,
+}
+
+/// Stable graph-source identity referenced by a generated region.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct SourceElementReference {
+	pub kind: SourceElementKind,
+	pub id: u64,
+}
+
+/// One deterministic generated-file region mapped back to graph source.
+///
+/// Lines and columns are one-based; the end coordinate is exclusive. Columns
+/// count UTF-8 bytes so hosts can map a region without reinterpreting source
+/// text encoding. The initial implementation maps generated source markers;
+/// later generators may provide narrower semantic regions.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct GeneratedSourceRegion {
+	pub path: String,
+	pub start_line: u32,
+	pub start_column: u32,
+	pub end_line: u32,
+	pub end_column: u32,
+	pub source: SourceElementReference,
+	pub related: Vec<SourceElementReference>,
+}
 
 /// A deterministic generated project represented by relative file paths.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GeneratedProject {
 	files: BTreeMap<String, String>,
+	traceability: Vec<GeneratedSourceRegion>,
 }
 
 impl GeneratedProject {
 	pub fn try_new(
 		files: impl IntoIterator<Item = (String, String)>,
+	) -> Result<Self, ProjectError> {
+		Self::try_new_with_traceability(files, Vec::new())
+	}
+
+	pub fn try_new_with_traceability(
+		files: impl IntoIterator<Item = (String, String)>,
+		traceability: impl IntoIterator<Item = GeneratedSourceRegion>,
 	) -> Result<Self, ProjectError> {
 		let mut canonical = BTreeMap::new();
 		for (path, content) in files {
@@ -28,7 +74,32 @@ impl GeneratedProject {
 				return Err(ProjectError::DUPLICATE_PATH { path });
 			}
 		}
-		Ok(Self { files: canonical })
+		let mut traceability = traceability.into_iter().collect::<Vec<_>>();
+		traceability.sort();
+		traceability.dedup();
+		for region in &traceability {
+			validate_path(&region.path)?;
+			if !canonical.contains_key(&region.path) {
+				return Err(ProjectError::TRACE_PATH_MISSING {
+					path: region.path.clone(),
+				});
+			}
+			if region.start_line == 0
+				|| region.start_column == 0
+				|| region.end_line < region.start_line
+				|| region.end_column == 0
+				|| (region.end_line == region.start_line
+					&& region.end_column <= region.start_column)
+			{
+				return Err(ProjectError::INVALID_TRACE_REGION {
+					path: region.path.clone(),
+				});
+			}
+		}
+		Ok(Self {
+			files: canonical,
+			traceability,
+		})
 	}
 
 	pub fn files(&self) -> &BTreeMap<String, String> {
@@ -37,6 +108,10 @@ impl GeneratedProject {
 
 	pub fn file(&self, path: &str) -> Option<&str> {
 		self.files.get(path).map(String::as_str)
+	}
+
+	pub fn traceability(&self) -> &[GeneratedSourceRegion] {
+		&self.traceability
 	}
 
 	/// Export the project as a deterministic ZIP archive.
@@ -98,6 +173,8 @@ pub enum ProjectError {
 	PATH_TRAVERSAL { path: String },
 	BACKSLASH_PATH { path: String },
 	DUPLICATE_PATH { path: String },
+	TRACE_PATH_MISSING { path: String },
+	INVALID_TRACE_REGION { path: String },
 }
 
 impl fmt::Display for ProjectError {
@@ -113,6 +190,15 @@ impl fmt::Display for ProjectError {
 			}
 			Self::DUPLICATE_PATH { path } => {
 				write!(f, "generated project contains duplicate path: {path}")
+			}
+			Self::TRACE_PATH_MISSING { path } => {
+				write!(
+					f,
+					"traceability references a missing generated path: {path}"
+				)
+			}
+			Self::INVALID_TRACE_REGION { path } => {
+				write!(f, "generated traceability region is invalid: {path}")
 			}
 		}
 	}
@@ -341,6 +427,49 @@ mod tests {
 		assert_eq!(
 			&first_archive[first_archive.len() - 22..first_archive.len() - 18],
 			&[0x50, 0x4b, 0x05, 0x06]
+		);
+	}
+
+	#[test]
+	fn generated_projects_validate_source_traceability() {
+		let project = GeneratedProject::try_new_with_traceability(
+			[("src/generated.ts".to_string(), "source\n".to_string())],
+			[GeneratedSourceRegion {
+				path: "src/generated.ts".to_string(),
+				start_line: 1,
+				start_column: 1,
+				end_line: 1,
+				end_column: 7,
+				source: SourceElementReference {
+					kind: SourceElementKind::NODE,
+					id: 10,
+				},
+				related: vec![],
+			}],
+		)
+		.unwrap();
+
+		assert_eq!(project.traceability().len(), 1);
+		assert_eq!(project.traceability()[0].source.id, 10);
+		assert_eq!(
+			GeneratedProject::try_new_with_traceability(
+				[("src/generated.ts".to_string(), "source\n".to_string())],
+				[GeneratedSourceRegion {
+					path: "missing.ts".to_string(),
+					start_line: 1,
+					start_column: 1,
+					end_line: 1,
+					end_column: 2,
+					source: SourceElementReference {
+						kind: SourceElementKind::NODE,
+						id: 10,
+					},
+					related: vec![],
+				}],
+			),
+			Err(ProjectError::TRACE_PATH_MISSING {
+				path: "missing.ts".to_string()
+			})
 		);
 	}
 }
