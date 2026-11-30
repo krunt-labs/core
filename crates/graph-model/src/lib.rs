@@ -826,22 +826,34 @@ impl GraphBuilder {
 		metadata.validate()?;
 
 		let mut ports = BTreeMap::new();
+		let mut node_port_owners = BTreeMap::new();
 		for node in self.nodes.values() {
 			validate_node(node)?;
 			for port in &node.ports {
 				register_port(&mut ports, port.id, port.direction, port.kind)?;
+				node_port_owners.insert(port.id, node.id);
 			}
 		}
+		let mut subgraph_node_owners = BTreeMap::new();
+		let mut subgraph_port_owners = BTreeMap::new();
 		for subgraph in self.subgraphs.values() {
 			validate_subgraph(subgraph)?;
 			for port in &subgraph.ports {
 				register_port(&mut ports, port.id, port.direction, port.kind)?;
+				subgraph_port_owners.insert(port.id, subgraph.id);
 			}
 			for node_id in &subgraph.nodes {
 				if !self.nodes.contains_key(node_id) {
 					return Err(DocumentError::MISSING_SUBGRAPH_NODE {
 						subgraph: subgraph.id,
 						node: *node_id,
+					});
+				}
+				if let Some(first) = subgraph_node_owners.insert(*node_id, subgraph.id) {
+					return Err(DocumentError::SUBGRAPH_NODE_MULTIPLE_OWNERS {
+						node: *node_id,
+						first,
+						second: subgraph.id,
 					});
 				}
 			}
@@ -887,6 +899,12 @@ impl GraphBuilder {
 					to: to.1,
 				});
 			}
+			validate_subgraph_boundary_edge(
+				edge,
+				&node_port_owners,
+				&subgraph_node_owners,
+				&subgraph_port_owners,
+			)?;
 		}
 
 		Ok(GraphDocument {
@@ -1035,6 +1053,55 @@ fn register_port(
 	Ok(())
 }
 
+fn validate_subgraph_boundary_edge(
+	edge: &Edge,
+	node_port_owners: &BTreeMap<PortId, NodeId>,
+	subgraph_node_owners: &BTreeMap<NodeId, SubgraphId>,
+	subgraph_port_owners: &BTreeMap<PortId, SubgraphId>,
+) -> Result<(), DocumentError> {
+	let from_subgraph = subgraph_port_owners.get(&edge.from);
+	let to_subgraph = subgraph_port_owners.get(&edge.to);
+	match (from_subgraph, to_subgraph) {
+		(None, None) => Ok(()),
+		(Some(_), Some(_)) => Err(DocumentError::INVALID_SUBGRAPH_BOUNDARY_EDGE {
+			edge: edge.id,
+			subgraph: *from_subgraph.expect("matched subgraph boundary source"),
+		}),
+		(Some(subgraph), None) => {
+			let Some(node) = node_port_owners.get(&edge.to) else {
+				return Err(DocumentError::INVALID_SUBGRAPH_BOUNDARY_EDGE {
+					edge: edge.id,
+					subgraph: *subgraph,
+				});
+			};
+			if subgraph_node_owners.get(node) == Some(subgraph) {
+				Ok(())
+			} else {
+				Err(DocumentError::INVALID_SUBGRAPH_BOUNDARY_EDGE {
+					edge: edge.id,
+					subgraph: *subgraph,
+				})
+			}
+		}
+		(None, Some(subgraph)) => {
+			let Some(node) = node_port_owners.get(&edge.from) else {
+				return Err(DocumentError::INVALID_SUBGRAPH_BOUNDARY_EDGE {
+					edge: edge.id,
+					subgraph: *subgraph,
+				});
+			};
+			if subgraph_node_owners.get(node) == Some(subgraph) {
+				Ok(())
+			} else {
+				Err(DocumentError::INVALID_SUBGRAPH_BOUNDARY_EDGE {
+					edge: edge.id,
+					subgraph: *subgraph,
+				})
+			}
+		}
+	}
+}
+
 /// Errors produced while creating or parsing a graph document.
 #[allow(non_camel_case_types)]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1073,6 +1140,15 @@ pub enum DocumentError {
 	MISSING_SUBGRAPH_NODE {
 		subgraph: SubgraphId,
 		node: NodeId,
+	},
+	SUBGRAPH_NODE_MULTIPLE_OWNERS {
+		node: NodeId,
+		first: SubgraphId,
+		second: SubgraphId,
+	},
+	INVALID_SUBGRAPH_BOUNDARY_EDGE {
+		edge: EdgeId,
+		subgraph: SubgraphId,
 	},
 	INVALID_EDGE_DIRECTION(EdgeId),
 	EDGE_KIND_MISMATCH {
@@ -1299,6 +1375,131 @@ mod tests {
 		let graph = builder.build().unwrap();
 		assert_eq!(graph.groups().len(), 1);
 		assert_eq!(graph.subgraphs()[0].ports().len(), 1);
+	}
+
+	#[test]
+	fn validates_connected_subgraph_boundaries_against_owned_nodes() {
+		let mut builder = GraphBuilder::new(metadata());
+		builder
+			.add_node(node(
+				1,
+				"backend.first",
+				&[(11, PortDirection::OUTPUT, PortKind::EXECUTION)],
+			))
+			.unwrap();
+		builder
+			.add_node(node(
+				2,
+				"backend.second",
+				&[(21, PortDirection::INPUT, PortKind::EXECUTION)],
+			))
+			.unwrap();
+		builder
+			.add_subgraph(
+				Subgraph::new(
+					SubgraphId::new(40).unwrap(),
+					[NodeId::new(1).unwrap(), NodeId::new(2).unwrap()],
+					[
+						SubgraphPort::new(
+							PortId::new(41).unwrap(),
+							PortDirection::OUTPUT,
+							PortKind::EXECUTION,
+						),
+						SubgraphPort::new(
+							PortId::new(42).unwrap(),
+							PortDirection::INPUT,
+							PortKind::EXECUTION,
+						),
+					],
+				)
+				.unwrap(),
+			)
+			.unwrap();
+		builder
+			.add_edge(Edge::new(
+				EdgeId::new(51).unwrap(),
+				PortId::new(41).unwrap(),
+				PortId::new(21).unwrap(),
+				EdgeKind::EXECUTION,
+			))
+			.unwrap();
+		builder
+			.add_edge(Edge::new(
+				EdgeId::new(52).unwrap(),
+				PortId::new(11).unwrap(),
+				PortId::new(42).unwrap(),
+				EdgeKind::EXECUTION,
+			))
+			.unwrap();
+
+		assert!(builder.build().is_ok());
+	}
+
+	#[test]
+	fn rejects_subgraph_nodes_with_multiple_owners() {
+		let mut builder = GraphBuilder::new(metadata());
+		builder.add_node(node(1, "backend.node", &[])).unwrap();
+		builder
+			.add_subgraph(
+				Subgraph::new(SubgraphId::new(40).unwrap(), [NodeId::new(1).unwrap()], []).unwrap(),
+			)
+			.unwrap();
+		builder
+			.add_subgraph(
+				Subgraph::new(SubgraphId::new(41).unwrap(), [NodeId::new(1).unwrap()], []).unwrap(),
+			)
+			.unwrap();
+
+		assert!(matches!(
+			builder.build(),
+			Err(DocumentError::SUBGRAPH_NODE_MULTIPLE_OWNERS { .. })
+		));
+	}
+
+	#[test]
+	fn rejects_subgraph_boundaries_connected_to_external_nodes() {
+		let mut builder = GraphBuilder::new(metadata());
+		builder
+			.add_node(node(
+				1,
+				"backend.first",
+				&[(11, PortDirection::OUTPUT, PortKind::EXECUTION)],
+			))
+			.unwrap();
+		builder
+			.add_node(node(
+				2,
+				"backend.second",
+				&[(21, PortDirection::INPUT, PortKind::EXECUTION)],
+			))
+			.unwrap();
+		builder
+			.add_subgraph(
+				Subgraph::new(
+					SubgraphId::new(40).unwrap(),
+					[NodeId::new(1).unwrap()],
+					[SubgraphPort::new(
+						PortId::new(41).unwrap(),
+						PortDirection::OUTPUT,
+						PortKind::EXECUTION,
+					)],
+				)
+				.unwrap(),
+			)
+			.unwrap();
+		builder
+			.add_edge(Edge::new(
+				EdgeId::new(51).unwrap(),
+				PortId::new(41).unwrap(),
+				PortId::new(21).unwrap(),
+				EdgeKind::EXECUTION,
+			))
+			.unwrap();
+
+		assert!(matches!(
+			builder.build(),
+			Err(DocumentError::INVALID_SUBGRAPH_BOUNDARY_EDGE { .. })
+		));
 	}
 
 	#[test]
