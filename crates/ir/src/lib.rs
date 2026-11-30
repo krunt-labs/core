@@ -223,6 +223,25 @@ pub struct IRSubgraphBoundary {
 	pub type_id: Option<TypeId>,
 }
 
+/// A typed argument binding between a subgraph invocation and its formal boundary.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct IRSubgraphBinding {
+	pub port: GraphPortId,
+	pub invocation_port: PortRef,
+	pub boundary: GraphPortId,
+	pub type_id: TypeId,
+}
+
+/// Typed call-site argument bindings for one reusable subgraph invocation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IRSubgraphInvocation {
+	pub node: GraphNodeId,
+	pub ir_node: IrNodeId,
+	pub target: GraphSubgraphId,
+	pub inputs: Vec<IRSubgraphBinding>,
+	pub outputs: Vec<IRSubgraphBinding>,
+}
+
 /// A reusable, non-recursive executable subgraph definition.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct IRSubgraph {
@@ -258,10 +277,11 @@ pub struct IRGraph {
 	control_edges: Vec<ControlEdge>,
 	data_edges: Vec<DataEdge>,
 	subgraphs: Vec<IRSubgraph>,
+	subgraph_invocations: Vec<IRSubgraphInvocation>,
 }
 
 impl IRGraph {
-	pub const CURRENT_VERSION: u32 = 3;
+	pub const CURRENT_VERSION: u32 = 4;
 
 	pub fn node(&self, id: IrNodeId) -> Option<&IRNode> {
 		self.nodes
@@ -289,6 +309,10 @@ impl IRGraph {
 	pub fn subgraphs(&self) -> &[IRSubgraph] {
 		&self.subgraphs
 	}
+
+	pub fn subgraph_invocations(&self) -> &[IRSubgraphInvocation] {
+		&self.subgraph_invocations
+	}
 }
 
 /// Errors raised while constructing an IR graph.
@@ -308,6 +332,15 @@ pub enum BuildError {
 	InvalidOutputPort(PortRef),
 	InvalidInputPort(PortRef),
 	MissingSubgraphBoundaryType(GraphPortId),
+	MISSING_SUBGRAPH_TARGET(GraphSubgraphId),
+	INVALID_SUBGRAPH_BINDING {
+		invocation: IrNodeId,
+		port: GraphPortId,
+	},
+	MISSING_SUBGRAPH_INVOCATION_BINDING {
+		invocation: IrNodeId,
+		boundary: GraphPortId,
+	},
 	TypeMismatch {
 		from: TypeId,
 		to: TypeId,
@@ -336,6 +369,7 @@ pub struct IRBuilder {
 	control_edges: Vec<ControlEdge>,
 	data_edges: Vec<DataEdge>,
 	subgraphs: BTreeMap<GraphSubgraphId, IRSubgraph>,
+	subgraph_invocations: Vec<IRSubgraphInvocation>,
 }
 
 impl IRBuilder {
@@ -359,6 +393,16 @@ impl IRBuilder {
 		subgraph.inputs.sort_by_key(|boundary| boundary.port);
 		subgraph.outputs.sort_by_key(|boundary| boundary.port);
 		self.subgraphs.insert(subgraph.id, subgraph);
+		Ok(())
+	}
+
+	pub fn add_subgraph_invocation(
+		&mut self,
+		mut invocation: IRSubgraphInvocation,
+	) -> Result<(), BuildError> {
+		invocation.inputs.sort_by_key(|binding| binding.port);
+		invocation.outputs.sort_by_key(|binding| binding.port);
+		self.subgraph_invocations.push(invocation);
 		Ok(())
 	}
 
@@ -408,6 +452,9 @@ impl IRBuilder {
 				self.validate_subgraph_boundary(boundary)?;
 			}
 		}
+		for invocation in &self.subgraph_invocations {
+			self.validate_subgraph_invocation(invocation)?;
+		}
 		for edge in &self.control_edges {
 			self.require_node(edge.from.node)?;
 			self.require_node(edge.to.node)?;
@@ -442,6 +489,7 @@ impl IRBuilder {
 			control_edges: self.control_edges,
 			data_edges: self.data_edges,
 			subgraphs: self.subgraphs.into_values().collect(),
+			subgraph_invocations: self.subgraph_invocations,
 		})
 	}
 
@@ -453,6 +501,77 @@ impl IRBuilder {
 		self.require_node(boundary.target.node)?;
 		if boundary.kind == SubgraphBoundaryKind::DATA && boundary.type_id.is_none() {
 			return Err(BuildError::MissingSubgraphBoundaryType(boundary.port));
+		}
+		Ok(())
+	}
+
+	fn validate_subgraph_invocation(
+		&self,
+		invocation: &IRSubgraphInvocation,
+	) -> Result<(), BuildError> {
+		let node = self.require_node(invocation.ir_node)?;
+		let target = self
+			.subgraphs
+			.get(&invocation.target)
+			.ok_or(BuildError::MISSING_SUBGRAPH_TARGET(invocation.target))?;
+		if !matches!(node.op, IROp::SUBGRAPH { id } if id == invocation.target) {
+			return Err(BuildError::INVALID_SUBGRAPH_BINDING {
+				invocation: invocation.ir_node,
+				port: GraphPortId(0),
+			});
+		}
+		let mut seen_ports = BTreeMap::new();
+		let mut seen_boundaries = BTreeMap::new();
+		for (bindings, boundaries, types, is_input) in [
+			(&invocation.inputs, &target.inputs, &node.input_types, true),
+			(
+				&invocation.outputs,
+				&target.outputs,
+				&node.output_types,
+				false,
+			),
+		] {
+			for binding in bindings {
+				if types
+					.get(usize::from(binding.invocation_port.index))
+					.is_none_or(|type_id| type_id.as_str() != "ANY" && type_id != &binding.type_id)
+				{
+					return Err(BuildError::INVALID_SUBGRAPH_BINDING {
+						invocation: invocation.ir_node,
+						port: binding.port,
+					});
+				}
+				let Some(boundary) = boundaries.iter().find(|boundary| {
+					boundary.port == binding.boundary && boundary.kind == SubgraphBoundaryKind::DATA
+				}) else {
+					return Err(BuildError::INVALID_SUBGRAPH_BINDING {
+						invocation: invocation.ir_node,
+						port: binding.port,
+					});
+				};
+				if boundary.type_id.as_ref() != Some(&binding.type_id)
+					|| !seen_ports.insert(binding.port, ()).is_none()
+					|| !seen_boundaries.insert(binding.boundary, ()).is_none()
+				{
+					return Err(BuildError::INVALID_SUBGRAPH_BINDING {
+						invocation: invocation.ir_node,
+						port: binding.port,
+					});
+				}
+				let _ = is_input;
+			}
+			for boundary in boundaries {
+				if boundary.kind == SubgraphBoundaryKind::DATA
+					&& !bindings
+						.iter()
+						.any(|binding| binding.boundary == boundary.port)
+				{
+					return Err(BuildError::MISSING_SUBGRAPH_INVOCATION_BINDING {
+						invocation: invocation.ir_node,
+						boundary: boundary.port,
+					});
+				}
+			}
 		}
 		Ok(())
 	}
@@ -557,6 +676,9 @@ pub fn fold_constant_control_flow(
 		}
 		for subgraph in &graph.subgraphs {
 			builder.add_subgraph(subgraph.clone())?;
+		}
+		for invocation in &graph.subgraph_invocations {
+			builder.add_subgraph_invocation(invocation.clone())?;
 		}
 
 		graph = builder.build()?;
@@ -687,6 +809,12 @@ pub fn eliminate_unreachable_nodes(
 		{
 			builder.add_data_edge(*edge)?;
 		}
+	}
+	for subgraph in &graph.subgraphs {
+		builder.add_subgraph(subgraph.clone())?;
+	}
+	for invocation in &graph.subgraph_invocations {
+		builder.add_subgraph_invocation(invocation.clone())?;
 	}
 
 	Ok((builder.build()?, OptimizationReport { removed_nodes }))

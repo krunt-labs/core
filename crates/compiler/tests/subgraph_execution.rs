@@ -1,6 +1,7 @@
 use krunt_backend_dsl::{
 	BackendDslPlugin, HTTP_REQUEST_NODE_TYPE, HTTP_ROUTE_NODE_TYPE, MERGE_NODE_TYPE,
-	SUBGRAPH_ID_PROPERTY, SUBGRAPH_NODE_TYPE, SUCCESS_RESPONSE_NODE_TYPE, TRY_CATCH_NODE_TYPE,
+	SUBGRAPH_ID_PROPERTY, SUBGRAPH_INPUT_BINDINGS_PROPERTY, SUBGRAPH_NODE_TYPE,
+	SUBGRAPH_OUTPUT_BINDINGS_PROPERTY, SUCCESS_RESPONSE_NODE_TYPE, TRY_CATCH_NODE_TYPE,
 };
 use krunt_compiler::compile;
 use krunt_graph_model::{
@@ -214,10 +215,26 @@ fn typed_data_subgraph_document(boundary_type: &str) -> krunt_graph_model::Graph
 	let invocation = node(
 		2,
 		SUBGRAPH_NODE_TYPE,
-		&[(SUBGRAPH_ID_PROPERTY, json!(40))],
+		&[
+			(SUBGRAPH_ID_PROPERTY, json!(40)),
+			(SUBGRAPH_INPUT_BINDINGS_PROPERTY, json!({"23": 403})),
+			(SUBGRAPH_OUTPUT_BINDINGS_PROPERTY, json!({"24": 404})),
+		],
 		&[
 			(21, PortDirection::INPUT, PortKind::EXECUTION, None),
 			(22, PortDirection::OUTPUT, PortKind::EXECUTION, None),
+			(
+				23,
+				PortDirection::INPUT,
+				PortKind::DATA,
+				Some("HttpRequest"),
+			),
+			(
+				24,
+				PortDirection::OUTPUT,
+				PortKind::DATA,
+				Some("HttpRequest"),
+			),
 		],
 	);
 	let body = node(
@@ -268,6 +285,12 @@ fn typed_data_subgraph_document(boundary_type: &str) -> krunt_graph_model::Graph
 		Edge::new(
 			EdgeId::new(103).unwrap(),
 			PortId::new(12).unwrap(),
+			PortId::new(23).unwrap(),
+			EdgeKind::DATA,
+		),
+		Edge::new(
+			EdgeId::new(108).unwrap(),
+			PortId::new(24).unwrap(),
 			PortId::new(42).unwrap(),
 			EdgeKind::DATA,
 		),
@@ -362,6 +385,14 @@ fn compiles_typed_subgraph_boundaries_into_traceable_ir_mappings() {
 		data_output.type_id.as_ref().unwrap().as_str(),
 		"HttpRequest"
 	);
+	let invocation = &result.ir().unwrap().subgraph_invocations()[0];
+	assert_eq!(invocation.target.0, 40);
+	assert_eq!(invocation.inputs.len(), 1);
+	assert_eq!(invocation.outputs.len(), 1);
+	assert_eq!(invocation.inputs[0].port.0, 23);
+	assert_eq!(invocation.inputs[0].boundary.0, 403);
+	assert_eq!(invocation.outputs[0].port.0, 24);
+	assert_eq!(invocation.outputs[0].boundary.0, 404);
 }
 
 #[test]
@@ -375,5 +406,5 @@ fn rejects_mismatched_typed_subgraph_boundary_data() {
 		.diagnostics()
 		.as_slice()
 		.iter()
-		.any(|diagnostic| diagnostic.code().as_str() == "TYPE.MISMATCH"));
+		.any(|diagnostic| diagnostic.code().as_str() == "TYPE.SUBGRAPH_BINDING_MISMATCH"));
 }

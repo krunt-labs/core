@@ -10,8 +10,9 @@ use krunt_diagnostics::{
 use krunt_graph_model::{EdgeKind, GraphDocument, Node, NodeId, PortDirection, PortId, PortKind};
 use krunt_ir::{
 	eliminate_unreachable_nodes, fold_constant_control_flow, BuildError, ControlEdge, DataEdge,
-	GraphNodeId, GraphSubgraphId, IRBuilder, IRGraph, IRNode, IROp, IRSubgraph, IRSubgraphBoundary,
-	PortRef, SourceMap, SubgraphBoundaryKind, TypeId,
+	GraphNodeId, GraphPortId, GraphSubgraphId, IRBuilder, IRGraph, IRNode, IROp, IRSubgraph,
+	IRSubgraphBinding, IRSubgraphBoundary, IRSubgraphInvocation, PortRef, SourceMap,
+	SubgraphBoundaryKind, TypeId,
 };
 use krunt_plugin_api::{
 	CapabilityId, LoweredOperation, LoweredOperationKind, NodeContract, PluginRegistry,
@@ -62,9 +63,29 @@ pub fn compile(document: &GraphDocument, plugins: &PluginRegistry) -> Compilatio
 		contracts.insert(node.id(), contract);
 	}
 	diagnostics.extend(plugins.analyze_graph(document));
+	let mut lowered_operations = BTreeMap::new();
+	if !diagnostics.has_errors() {
+		for node in document.nodes() {
+			let Some(plugin) = plugins.resolve(node.type_id()) else {
+				unreachable!("plugin resolution was completed during semantic analysis");
+			};
+			match plugin.lower_node_in_document(node, document) {
+				Ok(lowered) => {
+					lowered_operations.insert(node.id(), lowered);
+				}
+				Err(plugin_diagnostics) => diagnostics.extend(plugin_diagnostics),
+			}
+		}
+	}
 
 	let inferred_types = if !diagnostics.has_errors() {
-		infer_data_types(document, &contracts, &mut ambiguous_ports, &mut diagnostics)
+		infer_data_types(
+			document,
+			&contracts,
+			&lowered_operations,
+			&mut ambiguous_ports,
+			&mut diagnostics,
+		)
 	} else {
 		BTreeMap::new()
 	};
@@ -88,37 +109,31 @@ pub fn compile(document: &GraphDocument, plugins: &PluginRegistry) -> Compilatio
 
 	for (index, node) in document.nodes().iter().enumerate() {
 		let ir_id = krunt_ir::IrNodeId((index + 1) as u32);
-		let Some(plugin) = plugins.resolve(node.type_id()) else {
-			unreachable!("plugin resolution was completed during semantic analysis");
-		};
 		let contract = contracts
 			.get(&node.id())
 			.expect("contracts were collected during semantic analysis");
 
-		match plugin.lower_node_in_document(node, document) {
-			Ok(lowered) => {
-				resolve_ambiguous_ports_from_lowering(
-					node,
-					&lowered,
-					&ambiguous_ports,
-					&mut resolved_ambiguous_ports,
-				);
-				let lowered = specialize_lowered_operation(node, lowered, &inferred_types);
-				if !validate_lowered_operation(node, contract, &lowered, &mut diagnostics) {
-					continue;
-				}
-				register_port_bindings(node, ir_id, &mut port_bindings, &mut diagnostics);
-				let ir_node = ir_node(node, ir_id, lowered, contract);
-				if let Err(error) = builder.add_node(ir_node) {
-					diagnostics.push(ir_build_diagnostic(
-						GraphElementId::node(
-							krunt_graph_model::NodeId::new(node.id().as_u64()).unwrap(),
-						),
-						error,
-					));
-				}
-			}
-			Err(plugin_diagnostics) => diagnostics.extend(plugin_diagnostics),
+		let lowered = lowered_operations
+			.get(&node.id())
+			.cloned()
+			.expect("all nodes were lowered before IR construction");
+		resolve_ambiguous_ports_from_lowering(
+			node,
+			&lowered,
+			&ambiguous_ports,
+			&mut resolved_ambiguous_ports,
+		);
+		let lowered = specialize_lowered_operation(node, lowered, &inferred_types);
+		if !validate_lowered_operation(node, contract, &lowered, &mut diagnostics) {
+			continue;
+		}
+		register_port_bindings(node, ir_id, &mut port_bindings, &mut diagnostics);
+		let ir_node = ir_node(node, ir_id, lowered, contract);
+		if let Err(error) = builder.add_node(ir_node) {
+			diagnostics.push(ir_build_diagnostic(
+				GraphElementId::node(krunt_graph_model::NodeId::new(node.id().as_u64()).unwrap()),
+				error,
+			));
 		}
 	}
 	for port in ambiguous_ports.difference(&resolved_ambiguous_ports) {
@@ -162,6 +177,14 @@ pub fn compile(document: &GraphDocument, plugins: &PluginRegistry) -> Compilatio
 		build_ir_subgraphs(
 			document,
 			&port_bindings,
+			&inferred_types,
+			&mut builder,
+			&mut diagnostics,
+		);
+		build_ir_subgraph_invocations(
+			document,
+			&port_bindings,
+			&lowered_operations,
 			&inferred_types,
 			&mut builder,
 			&mut diagnostics,
@@ -402,11 +425,17 @@ enum InferenceConstraintSource {
 		from_port: PortId,
 		to_port: PortId,
 	},
+	SUBGRAPH_BINDING {
+		invocation: NodeId,
+		invocation_port: PortId,
+		boundary_port: PortId,
+	},
 }
 
 fn infer_data_types(
 	document: &GraphDocument,
 	contracts: &BTreeMap<NodeId, NodeContract>,
+	lowered_operations: &BTreeMap<NodeId, LoweredOperation>,
 	ambiguous_ports: &mut BTreeSet<PortId>,
 	diagnostics: &mut Diagnostics,
 ) -> BTreeMap<PortId, Type> {
@@ -541,6 +570,71 @@ fn infer_data_types(
 		active_ports.insert(edge.to());
 	}
 
+	for node in document.nodes() {
+		let Some(lowered) = lowered_operations.get(&node.id()) else {
+			continue;
+		};
+		let Some(subgraph_id) = lowered.subgraph_id() else {
+			continue;
+		};
+		let Some(subgraph) = document
+			.subgraphs()
+			.iter()
+			.find(|subgraph| subgraph.id().as_u64() == subgraph_id)
+		else {
+			continue;
+		};
+		for binding in lowered.subgraph_bindings() {
+			let invocation_port = PortId::new(binding.invocation_port())
+				.expect("validated lowered invocation port ID is positive");
+			let boundary_port = PortId::new(binding.boundary_port())
+				.expect("validated lowered boundary port ID is positive");
+			let Some(invocation_type) = port_types
+				.get(&invocation_port)
+				.and_then(|port| port.type_reference.as_ref())
+			else {
+				diagnostics.push(missing_subgraph_binding_type_diagnostic(
+					invocation_port,
+					boundary_port,
+				));
+				continue;
+			};
+			let Some(boundary_type) = port_types
+				.get(&boundary_port)
+				.and_then(|port| port.type_reference.as_ref())
+			else {
+				diagnostics.push(missing_subgraph_binding_type_diagnostic(
+					invocation_port,
+					boundary_port,
+				));
+				continue;
+			};
+			if !subgraph
+				.ports()
+				.iter()
+				.any(|port| port.id() == boundary_port)
+			{
+				continue;
+			}
+			let (from_type, to_type) = match binding.direction() {
+				PortDirection::INPUT => (invocation_type.clone(), boundary_type.clone()),
+				PortDirection::OUTPUT => (boundary_type.clone(), invocation_type.clone()),
+			};
+			constraints.push(InferredDataConstraint {
+				constraint: TypeConstraint::assignable(from_type.clone(), to_type.clone()),
+				from_type,
+				to_type,
+				source: InferenceConstraintSource::SUBGRAPH_BINDING {
+					invocation: node.id(),
+					invocation_port,
+					boundary_port,
+				},
+			});
+			active_ports.insert(invocation_port);
+			active_ports.insert(boundary_port);
+		}
+	}
+
 	constraints.sort_by_key(|constraint| constraint.source.clone());
 	let mut accepted = Vec::new();
 	for candidate in constraints {
@@ -565,6 +659,16 @@ fn infer_data_types(
 				InferenceConstraintSource::CONTRACT { node, port } => diagnostics.push(
 					contract_type_mismatch_diagnostic(node, port, &from_type, &to_type),
 				),
+				InferenceConstraintSource::SUBGRAPH_BINDING {
+					invocation_port,
+					boundary_port,
+					..
+				} => diagnostics.push(subgraph_binding_type_mismatch_diagnostic(
+					invocation_port,
+					boundary_port,
+					&from_type,
+					&to_type,
+				)),
 			}
 		}
 	}
@@ -1257,6 +1361,73 @@ fn build_ir_subgraphs(
 	}
 }
 
+fn build_ir_subgraph_invocations(
+	document: &GraphDocument,
+	port_bindings: &BTreeMap<PortId, PortBinding>,
+	lowered_operations: &BTreeMap<NodeId, LoweredOperation>,
+	inferred_types: &BTreeMap<PortId, Type>,
+	builder: &mut IRBuilder,
+	diagnostics: &mut Diagnostics,
+) {
+	for (index, node) in document.nodes().iter().enumerate() {
+		let Some(lowered) = lowered_operations.get(&node.id()) else {
+			continue;
+		};
+		if lowered.kind() != LoweredOperationKind::SUBGRAPH
+			|| lowered.subgraph_bindings().is_empty()
+		{
+			continue;
+		}
+		let Some(target) = lowered.subgraph_id() else {
+			continue;
+		};
+		let mut inputs = Vec::new();
+		let mut outputs = Vec::new();
+		for binding in lowered.subgraph_bindings() {
+			let direction = binding.direction();
+			let invocation_port = PortId::new(binding.invocation_port())
+				.expect("validated lowered invocation port ID is positive");
+			let boundary_port = PortId::new(binding.boundary_port())
+				.expect("validated lowered boundary port ID is positive");
+			let Some(invocation_binding) = port_bindings.get(&invocation_port).copied() else {
+				diagnostics.push(missing_port_diagnostic(invocation_port));
+				continue;
+			};
+			let Some(type_value) = inferred_types.get(&boundary_port) else {
+				diagnostics.push(missing_subgraph_binding_type_diagnostic(
+					invocation_port,
+					boundary_port,
+				));
+				continue;
+			};
+			let binding = IRSubgraphBinding {
+				port: GraphPortId(invocation_port.as_u64()),
+				invocation_port: PortRef {
+					node: invocation_binding.ir_node,
+					index: invocation_binding.index,
+				},
+				boundary: GraphPortId(boundary_port.as_u64()),
+				type_id: TypeId::new(type_value.to_reference())
+					.expect("inferred subgraph binding types are canonical"),
+			};
+			match direction {
+				PortDirection::INPUT => inputs.push(binding),
+				PortDirection::OUTPUT => outputs.push(binding),
+			}
+		}
+		let invocation = IRSubgraphInvocation {
+			node: GraphNodeId(node.id().as_u64()),
+			ir_node: krunt_ir::IrNodeId((index + 1) as u32),
+			target: GraphSubgraphId(target),
+			inputs,
+			outputs,
+		};
+		if let Err(error) = builder.add_subgraph_invocation(invocation) {
+			diagnostics.push(ir_build_diagnostic(GraphElementId::NODE(node.id()), error));
+		}
+	}
+}
+
 fn add_control_edge(
 	from: PortId,
 	to: PortId,
@@ -1489,6 +1660,42 @@ fn type_mismatch_diagnostic(
 		RelatedElement::new(GraphElementId::PORT(from_port)),
 		RelatedElement::new(GraphElementId::EDGE(edge)),
 	])
+}
+
+fn missing_subgraph_binding_type_diagnostic(
+	invocation_port: PortId,
+	boundary_port: PortId,
+) -> Diagnostic {
+	Diagnostic::new(
+		DiagnosticCode::new("TYPE.SUBGRAPH_BINDING_MISSING_REFERENCE").unwrap(),
+		Severity::ERROR,
+		CompilerStage::TYPE_ANALYSIS,
+		"A subgraph call-site binding requires resolved types on both ports.",
+		GraphElementId::PORT(invocation_port),
+	)
+	.unwrap()
+	.with_related([RelatedElement::new(GraphElementId::PORT(boundary_port))])
+}
+
+fn subgraph_binding_type_mismatch_diagnostic(
+	invocation_port: PortId,
+	boundary_port: PortId,
+	from_type: &Type,
+	to_type: &Type,
+) -> Diagnostic {
+	Diagnostic::new(
+		DiagnosticCode::new("TYPE.SUBGRAPH_BINDING_MISMATCH").unwrap(),
+		Severity::ERROR,
+		CompilerStage::TYPE_ANALYSIS,
+		format!(
+			"Cannot bind subgraph data type '{}' to incompatible type '{}'.",
+			from_type.to_reference(),
+			to_type.to_reference(),
+		),
+		GraphElementId::PORT(invocation_port),
+	)
+	.unwrap()
+	.with_related([RelatedElement::new(GraphElementId::PORT(boundary_port))])
 }
 
 fn contract_type_mismatch_diagnostic(
@@ -2682,6 +2889,7 @@ mod tests {
 		let inferred = infer_data_types(
 			&document,
 			&contracts_for(&document, &registry),
+			&BTreeMap::new(),
 			&mut ambiguous_ports,
 			&mut diagnostics,
 		);
@@ -2730,6 +2938,7 @@ mod tests {
 		let inferred = infer_data_types(
 			&document,
 			&contracts_for(&document, &registry),
+			&BTreeMap::new(),
 			&mut ambiguous_ports,
 			&mut diagnostics,
 		);
@@ -2754,6 +2963,7 @@ mod tests {
 		let inferred = infer_data_types(
 			&document,
 			&contracts_for(&document, &registry),
+			&BTreeMap::new(),
 			&mut ambiguous_ports,
 			&mut diagnostics,
 		);

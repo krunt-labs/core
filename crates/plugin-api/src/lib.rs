@@ -5,7 +5,9 @@
 //! generated files, or a specific framework.
 
 use krunt_diagnostics::Diagnostic;
-use krunt_graph_model::{GraphDocument, Node, NodeTypeId, PluginReference, PortKind};
+use krunt_graph_model::{
+	GraphDocument, Node, NodeTypeId, PluginReference, PortDirection, PortKind,
+};
 use krunt_ir::{AsyncKind, EffectId, OperationId, TypeId};
 use serde::Serialize;
 use serde_json::Value;
@@ -205,6 +207,36 @@ pub enum LoweredOperationKind {
 	SUBGRAPH,
 }
 
+/// A target-neutral argument binding at a reusable subgraph call site.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct LoweredSubgraphBinding {
+	invocation_port: u64,
+	boundary_port: u64,
+	direction: PortDirection,
+}
+
+impl LoweredSubgraphBinding {
+	pub fn new(invocation_port: u64, boundary_port: u64, direction: PortDirection) -> Self {
+		Self {
+			invocation_port,
+			boundary_port,
+			direction,
+		}
+	}
+
+	pub fn invocation_port(&self) -> u64 {
+		self.invocation_port
+	}
+
+	pub fn boundary_port(&self) -> u64 {
+		self.boundary_port
+	}
+
+	pub fn direction(&self) -> PortDirection {
+		self.direction
+	}
+}
+
 /// The target-neutral operation returned by a semantic plugin.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct LoweredOperation {
@@ -217,6 +249,7 @@ pub struct LoweredOperation {
 	attributes: BTreeMap<String, String>,
 	returns: bool,
 	subgraph_id: Option<u64>,
+	subgraph_bindings: Vec<LoweredSubgraphBinding>,
 }
 
 impl LoweredOperation {
@@ -240,6 +273,7 @@ impl LoweredOperation {
 			attributes: BTreeMap::new(),
 			returns: false,
 			subgraph_id: None,
+			subgraph_bindings: Vec::new(),
 		}
 	}
 
@@ -274,6 +308,16 @@ impl LoweredOperation {
 	/// Attach the target identity for a reusable subgraph invocation.
 	pub fn with_subgraph_id(mut self, subgraph_id: u64) -> Self {
 		self.subgraph_id = Some(subgraph_id);
+		self
+	}
+
+	/// Attach deterministic call-site argument bindings for a reusable subgraph.
+	pub fn with_subgraph_bindings(
+		mut self,
+		bindings: impl IntoIterator<Item = LoweredSubgraphBinding>,
+	) -> Self {
+		self.subgraph_bindings = bindings.into_iter().collect();
+		self.subgraph_bindings.sort();
 		self
 	}
 
@@ -320,6 +364,10 @@ impl LoweredOperation {
 
 	pub fn subgraph_id(&self) -> Option<u64> {
 		self.subgraph_id
+	}
+
+	pub fn subgraph_bindings(&self) -> &[LoweredSubgraphBinding] {
+		&self.subgraph_bindings
 	}
 }
 

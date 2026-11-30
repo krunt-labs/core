@@ -16,10 +16,11 @@ use krunt_graph_model::{
 };
 use krunt_ir::{AsyncKind, EffectId, OperationId, TypeId};
 use krunt_plugin_api::{
-	LoweredOperation, LoweredOperationKind, NodeContract, NodeDescriptor as CatalogNodeDescriptor,
-	PluginApiError, PluginCatalogEntry, PluginManifest, PluginRegistry, PortContract,
-	PortDescriptor as CatalogPortDescriptor, PropertyDescriptor as CatalogPropertyDescriptor,
-	PropertyKind as CatalogPropertyKind, SemanticPlugin,
+	LoweredOperation, LoweredOperationKind, LoweredSubgraphBinding, NodeContract,
+	NodeDescriptor as CatalogNodeDescriptor, PluginApiError, PluginCatalogEntry, PluginManifest,
+	PluginRegistry, PortContract, PortDescriptor as CatalogPortDescriptor,
+	PropertyDescriptor as CatalogPropertyDescriptor, PropertyKind as CatalogPropertyKind,
+	SemanticPlugin,
 };
 use krunt_type_system::Type;
 use serde::Serialize;
@@ -62,6 +63,8 @@ pub const VALIDATION_ERROR_DEFAULT_STATUS_CODE: u16 = 400;
 pub const VALIDATION_ERROR_DEFAULT_MESSAGE: &str = "Validation failed";
 pub const CRON_SCHEDULE_PROPERTY: &str = "schedule";
 pub const SUBGRAPH_ID_PROPERTY: &str = "subgraph_id";
+pub const SUBGRAPH_INPUT_BINDINGS_PROPERTY: &str = "input_bindings";
+pub const SUBGRAPH_OUTPUT_BINDINGS_PROPERTY: &str = "output_bindings";
 pub const ENTITY_NAME_PROPERTY: &str = "name";
 pub const ENTITY_FIELDS_PROPERTY: &str = "fields";
 pub const RESPONSE_BODY_TYPE_PROPERTY: &str = "body_type";
@@ -567,12 +570,26 @@ impl BackendDslPlugin {
 					"out",
 					PortContract::new(PortKind::EXECUTION, None, true),
 				)],
-				properties: vec![BackendPropertyDescriptor::new(
-					SUBGRAPH_ID_PROPERTY,
-					BackendPropertyKind::INTEGER,
-					true,
-					None,
-				)],
+				properties: vec![
+					BackendPropertyDescriptor::new(
+						SUBGRAPH_ID_PROPERTY,
+						BackendPropertyKind::INTEGER,
+						true,
+						None,
+					),
+					BackendPropertyDescriptor::new(
+						SUBGRAPH_INPUT_BINDINGS_PROPERTY,
+						BackendPropertyKind::OBJECT,
+						false,
+						Some(Value::Object(serde_json::Map::new())),
+					),
+					BackendPropertyDescriptor::new(
+						SUBGRAPH_OUTPUT_BINDINGS_PROPERTY,
+						BackendPropertyKind::OBJECT,
+						false,
+						Some(Value::Object(serde_json::Map::new())),
+					),
+				],
 			},
 			BackendNodeDescriptor {
 				type_id: entity_type,
@@ -940,7 +957,7 @@ impl krunt_plugin_api::SemanticPlugin for BackendDslPlugin {
 			BRANCH_NODE_TYPE => branch_contract(),
 			MERGE_NODE_TYPE => merge_contract(),
 			LOOP_NODE_TYPE => loop_contract(),
-			SUBGRAPH_NODE_TYPE => subgraph_contract(),
+			SUBGRAPH_NODE_TYPE => subgraph_contract(node),
 			ENTITY_NODE_TYPE => entity_contract(),
 			REPOSITORY_NODE_TYPE => repository_contract(),
 			QUERY_NODE_TYPE => query_contract(),
@@ -1064,11 +1081,22 @@ impl krunt_plugin_api::SemanticPlugin for BackendDslPlugin {
 				.map(|diagnostic| *diagnostic)
 				.into_iter()
 				.collect(),
-			SUBGRAPH_NODE_TYPE => subgraph_reference(node)
-				.err()
-				.map(|diagnostic| *diagnostic)
-				.into_iter()
-				.collect(),
+			SUBGRAPH_NODE_TYPE => {
+				let mut diagnostics = subgraph_reference(node)
+					.err()
+					.map(|diagnostic| *diagnostic)
+					.into_iter()
+					.collect::<Vec<_>>();
+				for property in [
+					(SUBGRAPH_INPUT_BINDINGS_PROPERTY, PortDirection::INPUT),
+					(SUBGRAPH_OUTPUT_BINDINGS_PROPERTY, PortDirection::OUTPUT),
+				] {
+					if let Err(diagnostic) = subgraph_bindings(node, property.0, property.1) {
+						diagnostics.push(*diagnostic);
+					}
+				}
+				diagnostics
+			}
 			ENTITY_NODE_TYPE => entity_properties(node)
 				.err()
 				.map(|diagnostic| *diagnostic)
@@ -1189,16 +1217,46 @@ impl krunt_plugin_api::SemanticPlugin for BackendDslPlugin {
 			.with_attribute("control.kind", "LOOP")),
 			SUBGRAPH_NODE_TYPE => {
 				let subgraph_id = subgraph_reference(node).map_err(|error| vec![*error])?;
+				let input_bindings =
+					subgraph_bindings(node, SUBGRAPH_INPUT_BINDINGS_PROPERTY, PortDirection::INPUT)
+						.map_err(|error| vec![*error])?;
+				let output_bindings = subgraph_bindings(
+					node,
+					SUBGRAPH_OUTPUT_BINDINGS_PROPERTY,
+					PortDirection::OUTPUT,
+				)
+				.map_err(|error| vec![*error])?;
 				Ok(LoweredOperation::new(
 					OperationId::new(SUBGRAPH_NODE_TYPE).expect("static operation is valid"),
-					[],
-					[],
+					node.ports()
+						.iter()
+						.filter(|port| {
+							port.direction() == PortDirection::INPUT
+								&& port.kind() == PortKind::DATA
+						})
+						.map(|port| type_id_for_port(port)),
+					node.ports()
+						.iter()
+						.filter(|port| {
+							port.direction() == PortDirection::OUTPUT
+								&& port.kind() == PortKind::DATA
+						})
+						.map(|port| type_id_for_port(port)),
 					AsyncKind::ASYNC,
 					[],
 				)
 				.with_kind(LoweredOperationKind::SUBGRAPH)
 				.with_attribute("control.kind", "SUBGRAPH")
-				.with_subgraph_id(subgraph_id.as_u64()))
+				.with_subgraph_id(subgraph_id.as_u64())
+				.with_subgraph_bindings(input_bindings.into_iter().chain(output_bindings).map(
+					|binding| {
+						LoweredSubgraphBinding::new(
+							binding.invocation_port.as_u64(),
+							binding.boundary_port.as_u64(),
+							binding.direction,
+						)
+					},
+				)))
 			}
 			ENTITY_NODE_TYPE => {
 				let properties = entity_properties(node).map_err(|error| vec![*error])?;
@@ -1764,10 +1822,28 @@ fn loop_contract() -> NodeContract {
 	.with_loop(true)
 }
 
-fn subgraph_contract() -> NodeContract {
+fn subgraph_contract(node: &Node) -> NodeContract {
 	NodeContract::new(
-		[PortContract::new(PortKind::EXECUTION, None, true)],
-		[PortContract::new(PortKind::EXECUTION, None, true)],
+		node.ports()
+			.iter()
+			.filter(|port| port.direction() == PortDirection::INPUT)
+			.map(|port| {
+				PortContract::new(
+					port.kind(),
+					(port.kind() == PortKind::DATA).then(|| type_id_for_port(port)),
+					true,
+				)
+			}),
+		node.ports()
+			.iter()
+			.filter(|port| port.direction() == PortDirection::OUTPUT)
+			.map(|port| {
+				PortContract::new(
+					port.kind(),
+					(port.kind() == PortKind::DATA).then(|| type_id_for_port(port)),
+					true,
+				)
+			}),
 		[],
 		[],
 		[],
@@ -2291,6 +2367,7 @@ fn validate_subgraph_references(document: &GraphDocument) -> Vec<Diagnostic> {
 				),
 			));
 		}
+		diagnostics.extend(validate_subgraph_invocation_bindings(node, target_subgraph));
 
 		for source_subgraph in document
 			.subgraphs()
@@ -2343,6 +2420,128 @@ fn subgraph_reaches(
 		}
 	}
 	false
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ParsedSubgraphBinding {
+	invocation_port: PortId,
+	boundary_port: PortId,
+	direction: PortDirection,
+}
+
+fn validate_subgraph_invocation_bindings(
+	node: &Node,
+	target_subgraph: &Subgraph,
+) -> Vec<Diagnostic> {
+	let mut diagnostics = Vec::new();
+	let Ok(input_bindings) =
+		subgraph_bindings(node, SUBGRAPH_INPUT_BINDINGS_PROPERTY, PortDirection::INPUT)
+	else {
+		return diagnostics;
+	};
+	let Ok(output_bindings) = subgraph_bindings(
+		node,
+		SUBGRAPH_OUTPUT_BINDINGS_PROPERTY,
+		PortDirection::OUTPUT,
+	) else {
+		return diagnostics;
+	};
+	let mut bound_ports = BTreeSet::new();
+	let mut bound_boundaries = BTreeSet::new();
+
+	for binding in input_bindings.into_iter().chain(output_bindings) {
+		let Some(invocation_port) = node
+			.ports()
+			.iter()
+			.find(|port| port.id() == binding.invocation_port)
+		else {
+			diagnostics.push(*node_diagnostic(
+				node,
+				"BACKEND_DSL.SUBGRAPH_BINDING_PORT",
+				format!(
+					"Subgraph binding references missing invocation port {}.",
+					binding.invocation_port.as_u64()
+				),
+			));
+			continue;
+		};
+		if invocation_port.direction() != binding.direction
+			|| invocation_port.kind() != PortKind::DATA
+		{
+			diagnostics.push(*subgraph_port_diagnostic(
+				binding.invocation_port,
+				"BACKEND_DSL.SUBGRAPH_BINDING_PORT_KIND",
+				"Subgraph call-site bindings must reference data ports with the declared direction.",
+			));
+		}
+		if !bound_ports.insert(binding.invocation_port) {
+			diagnostics.push(*subgraph_port_diagnostic(
+				binding.invocation_port,
+				"BACKEND_DSL.SUBGRAPH_BINDING_DUPLICATE",
+				"A subgraph invocation port may have only one boundary binding.",
+			));
+		}
+		let Some(boundary) = target_subgraph
+			.ports()
+			.iter()
+			.find(|port| port.id() == binding.boundary_port)
+		else {
+			diagnostics.push(*subgraph_port_diagnostic(
+				binding.invocation_port,
+				"BACKEND_DSL.SUBGRAPH_BINDING_BOUNDARY",
+				format!(
+					"Subgraph binding references missing boundary port {}.",
+					binding.boundary_port.as_u64()
+				),
+			));
+			continue;
+		};
+		let expected_boundary_direction = match binding.direction {
+			PortDirection::INPUT => PortDirection::OUTPUT,
+			PortDirection::OUTPUT => PortDirection::INPUT,
+		};
+		if boundary.kind() != PortKind::DATA
+			|| boundary.direction() != expected_boundary_direction
+			|| boundary.type_reference().is_none()
+		{
+			diagnostics.push(*subgraph_port_diagnostic(
+				binding.boundary_port,
+				"BACKEND_DSL.SUBGRAPH_BINDING_BOUNDARY_KIND",
+				"Subgraph call-site bindings must target a typed data boundary with the opposite direction.",
+			));
+		}
+		if !bound_boundaries.insert(binding.boundary_port) {
+			diagnostics.push(*subgraph_port_diagnostic(
+				binding.boundary_port,
+				"BACKEND_DSL.SUBGRAPH_BINDING_DUPLICATE",
+				"A subgraph boundary may have only one call-site binding.",
+			));
+		}
+	}
+
+	for port in target_subgraph.ports() {
+		if port.kind() != PortKind::DATA {
+			continue;
+		}
+		if !bound_boundaries.contains(&port.id()) {
+			diagnostics.push(*subgraph_port_diagnostic(
+				port.id(),
+				"BACKEND_DSL.SUBGRAPH_BINDING_MISSING",
+				"Every typed subgraph data boundary must be bound at each invocation.",
+			));
+		}
+	}
+	for port in node.ports() {
+		if port.kind() == PortKind::DATA && !bound_ports.contains(&port.id()) {
+			diagnostics.push(*subgraph_port_diagnostic(
+				port.id(),
+				"BACKEND_DSL.SUBGRAPH_BINDING_UNBOUND",
+				"Every subgraph invocation data port must be declared in a boundary binding.",
+			));
+		}
+	}
+
+	diagnostics
 }
 
 fn subgraph_port_diagnostic(
@@ -2776,6 +2975,70 @@ fn subgraph_reference(node: &Node) -> Result<SubgraphId, Box<Diagnostic>> {
 			"Subgraph property 'subgraph_id' must be a positive integer.",
 		)
 	})
+}
+
+fn subgraph_bindings(
+	node: &Node,
+	property: &str,
+	direction: PortDirection,
+) -> Result<Vec<ParsedSubgraphBinding>, Box<Diagnostic>> {
+	let Some(value) = node.properties().get(property) else {
+		return Ok(Vec::new());
+	};
+	let Some(bindings) = value.as_object() else {
+		return Err(node_diagnostic(
+			node,
+			"BACKEND_DSL.SUBGRAPH_BINDINGS_TYPE",
+			format!("Subgraph property '{property}' must be an object mapping port IDs to boundary IDs."),
+		));
+	};
+	let mut parsed = Vec::new();
+	for (invocation_port, boundary) in bindings {
+		let Ok(invocation_port) = invocation_port.parse::<u64>() else {
+			return Err(node_diagnostic(
+				node,
+				"BACKEND_DSL.SUBGRAPH_BINDINGS_PORT",
+				format!("Subgraph property '{property}' contains an invalid invocation port ID."),
+			));
+		};
+		let Some(boundary_port) = boundary.as_u64() else {
+			return Err(node_diagnostic(
+				node,
+				"BACKEND_DSL.SUBGRAPH_BINDINGS_BOUNDARY",
+				format!("Subgraph property '{property}' must map each port ID to a positive boundary ID."),
+			));
+		};
+		let Ok(invocation_port) = PortId::new(invocation_port) else {
+			return Err(node_diagnostic(
+				node,
+				"BACKEND_DSL.SUBGRAPH_BINDINGS_PORT",
+				format!("Subgraph property '{property}' contains an invalid invocation port ID."),
+			));
+		};
+		let Ok(boundary_port) = PortId::new(boundary_port) else {
+			return Err(node_diagnostic(
+				node,
+				"BACKEND_DSL.SUBGRAPH_BINDINGS_BOUNDARY",
+				format!("Subgraph property '{property}' contains an invalid boundary port ID."),
+			));
+		};
+		parsed.push(ParsedSubgraphBinding {
+			invocation_port,
+			boundary_port,
+			direction,
+		});
+	}
+	parsed.sort();
+	Ok(parsed)
+}
+
+fn type_id_for_port(port: &krunt_graph_model::Port) -> TypeId {
+	TypeId::new(
+		port.type_reference()
+			.map(|reference| reference.as_str())
+			.unwrap_or("ANY"),
+	)
+	.expect("validated graph port type is non-empty")
 }
 
 fn entity_name(node: &Node) -> Result<String, Box<Diagnostic>> {
@@ -3873,13 +4136,21 @@ mod tests {
 		assert_eq!(descriptor.category(), "Flow");
 		assert_eq!(descriptor.inputs().len(), 1);
 		assert_eq!(descriptor.outputs().len(), 1);
-		assert_eq!(descriptor.properties().len(), 1);
+		assert_eq!(descriptor.properties().len(), 3);
 		assert_eq!(descriptor.properties()[0].key(), SUBGRAPH_ID_PROPERTY);
 		assert_eq!(
 			descriptor.properties()[0].kind(),
 			&BackendPropertyKind::INTEGER
 		);
 		assert!(descriptor.properties()[0].required());
+		assert_eq!(
+			descriptor.properties()[1].key(),
+			SUBGRAPH_INPUT_BINDINGS_PROPERTY
+		);
+		assert_eq!(
+			descriptor.properties()[2].key(),
+			SUBGRAPH_OUTPUT_BINDINGS_PROPERTY
+		);
 
 		let node = Node::new(
 			NodeId::new(2).unwrap(),

@@ -116,6 +116,10 @@ pub struct TypeScriptFunction {
 	operations: Vec<TypeScriptOperation>,
 	control_edges: Vec<TypeScriptControlEdge>,
 	data_edges: Vec<TypeScriptDataEdge>,
+	subgraph_parameters: Vec<TypeScriptSubgraphParameter>,
+	subgraph_boundary_inputs: BTreeMap<TypeScriptPortRef, String>,
+	subgraph_output: Option<TypeScriptPortRef>,
+	subgraph_invocations: Vec<TypeScriptSubgraphInvocation>,
 }
 
 impl TypeScriptFunction {
@@ -162,6 +166,26 @@ impl TypeScriptFunction {
 pub enum TypeScriptFunctionKind {
 	ENTRY,
 	SUBGRAPH,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct TypeScriptSubgraphParameter {
+	boundary: u64,
+	name: String,
+	type_value: TypeScriptType,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct TypeScriptSubgraphInvocation {
+	operation: TypeScriptOperationId,
+	target: u64,
+	inputs: BTreeMap<u64, u16>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum TypeScriptDataReference {
+	OPERATION(TypeScriptPortRef),
+	PARAMETER(String),
 }
 
 /// A language-level operation that still retains universal source identity.
@@ -586,6 +610,67 @@ fn lower_function(
 	} else {
 		AsyncKind::SYNC
 	};
+	let subgraph_definition = subgraph_id.and_then(|id| {
+		graph
+			.subgraphs()
+			.iter()
+			.find(|subgraph| subgraph.id.0 == id)
+	});
+	let mut subgraph_parameters = Vec::new();
+	let mut subgraph_boundary_inputs = BTreeMap::new();
+	let mut subgraph_output = None;
+	if let Some(subgraph) = subgraph_definition {
+		for boundary in subgraph
+			.inputs
+			.iter()
+			.filter(|boundary| boundary.kind == krunt_ir::SubgraphBoundaryKind::DATA)
+		{
+			let name = format!("subgraph_input_{}", boundary.port.0);
+			subgraph_parameters.push(TypeScriptSubgraphParameter {
+				boundary: boundary.port.0,
+				name: name.clone(),
+				type_value: lower_type(
+					boundary
+						.type_id
+						.as_ref()
+						.expect("validated data boundary has a type"),
+				),
+			});
+			subgraph_boundary_inputs.insert(
+				TypeScriptPortRef::new(
+					TypeScriptOperationId::new(boundary.target.node.0),
+					boundary.target.index,
+				),
+				name,
+			);
+		}
+		subgraph_output = subgraph
+			.outputs
+			.iter()
+			.find(|boundary| boundary.kind == krunt_ir::SubgraphBoundaryKind::DATA)
+			.map(|boundary| {
+				TypeScriptPortRef::new(
+					TypeScriptOperationId::new(boundary.target.node.0),
+					boundary.target.index,
+				)
+			});
+	}
+	let subgraph_invocations = graph
+		.subgraph_invocations()
+		.iter()
+		.filter(|invocation| {
+			operation_ids.contains(&TypeScriptOperationId::new(invocation.ir_node.0))
+		})
+		.map(|invocation| TypeScriptSubgraphInvocation {
+			operation: TypeScriptOperationId::new(invocation.ir_node.0),
+			target: invocation.target.0,
+			inputs: invocation
+				.inputs
+				.iter()
+				.map(|binding| (binding.boundary.0, binding.invocation_port.index))
+				.collect(),
+		})
+		.collect();
 	TypeScriptFunction {
 		name: name.to_string(),
 		kind,
@@ -635,6 +720,10 @@ fn lower_function(
 				),
 			})
 			.collect(),
+		subgraph_parameters,
+		subgraph_boundary_inputs,
+		subgraph_output,
+		subgraph_invocations,
 	}
 }
 
@@ -800,7 +889,7 @@ fn render_function(
 		""
 	};
 	let response_type = if function.kind() == TypeScriptFunctionKind::SUBGRAPH {
-		"void".to_string()
+		subgraph_response_type(function)
 	} else {
 		http_response_type(function)
 	};
@@ -810,15 +899,26 @@ fn render_function(
 		response_type
 	};
 	let request_parameter = http_request_parameter(function);
-	let parameters = match (accepts_request, requires_runtime) {
-		(true, true) => format!("{request_parameter}, runtime: KruntRuntime"),
-		(true, false) => request_parameter,
-		(false, true) => "runtime: KruntRuntime".to_string(),
-		(false, false) => String::new(),
-	};
+	let mut parameters = Vec::new();
+	if accepts_request {
+		parameters.push(request_parameter);
+	}
+	parameters.extend(function.subgraph_parameters.iter().map(|parameter| {
+		format!(
+			"{}: {}",
+			parameter.name,
+			render_type_annotation(Some(&parameter.type_value)),
+		)
+	}));
+	if requires_runtime {
+		parameters.push("runtime: KruntRuntime".to_string());
+	}
 	source.push_str(&format!(
 		"export {}function {}({}): {} {{\n",
-		async_prefix, function_name, parameters, return_type,
+		async_prefix,
+		function_name,
+		parameters.join(", "),
+		return_type,
 	));
 
 	let data_inputs = data_inputs(function);
@@ -834,8 +934,25 @@ fn render_function(
 	} else {
 		render_linear_function_body(&mut source, function, &data_inputs, &output_arities);
 	}
+	if function.kind() == TypeScriptFunctionKind::SUBGRAPH && !has_structured_control_flow(function)
+	{
+		render_subgraph_return(&mut source, function, &output_arities, "  ");
+	}
 	source.push_str("}\n");
 	source
+}
+
+fn subgraph_response_type(function: &TypeScriptFunction) -> String {
+	let Some(reference) = function.subgraph_output else {
+		return "void".to_string();
+	};
+	function
+		.operations
+		.iter()
+		.find(|operation| operation.id == reference.node())
+		.and_then(|operation| operation.output_types.get(usize::from(reference.index())))
+		.map(|type_value| render_type_annotation(Some(type_value)))
+		.unwrap_or_else(|| "unknown".to_string())
 }
 
 fn has_structured_control_flow(function: &TypeScriptFunction) -> bool {
@@ -854,7 +971,7 @@ fn has_structured_control_flow(function: &TypeScriptFunction) -> bool {
 fn render_linear_function_body(
 	source: &mut String,
 	function: &TypeScriptFunction,
-	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptPortRef>>>,
+	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptDataReference>>>,
 	output_arities: &BTreeMap<TypeScriptOperationId, usize>,
 ) {
 	for operation in &function.operations {
@@ -894,7 +1011,7 @@ fn render_linear_function_body(
 fn render_structured_function_body(
 	source: &mut String,
 	function: &TypeScriptFunction,
-	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptPortRef>>>,
+	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptDataReference>>>,
 	output_arities: &BTreeMap<TypeScriptOperationId, usize>,
 	subgraph_runtime_requirements: &BTreeMap<u64, bool>,
 ) {
@@ -1014,17 +1131,15 @@ fn render_structured_function_body(
 				source.push_str("        // krunt:subgraph=");
 				source.push_str(&id.to_string());
 				source.push('\n');
-				source.push_str("        await subgraph_");
-				source.push_str(&id.to_string());
-				source.push('(');
-				if subgraph_runtime_requirements
-					.get(id)
-					.copied()
-					.unwrap_or(false)
-				{
-					source.push_str("runtime");
-				}
-				source.push_str(");\n");
+				render_subgraph_invocation(
+					source,
+					function,
+					operation,
+					*id,
+					data_inputs,
+					output_arities,
+					subgraph_runtime_requirements,
+				);
 				render_next_control(source, function, operation, 0, "        ");
 				source.push_str("        break;\n");
 			}
@@ -1052,10 +1167,83 @@ fn render_structured_function_body(
 	}
 	source.push_str("  }\n");
 	if function.kind() == TypeScriptFunctionKind::SUBGRAPH {
-		source.push_str("  return;\n");
+		render_subgraph_return(source, function, output_arities, "  ");
 	} else {
 		source.push_str("  return undefined as never;\n");
 	}
+}
+
+fn render_subgraph_invocation(
+	source: &mut String,
+	function: &TypeScriptFunction,
+	operation: &TypeScriptOperation,
+	id: u64,
+	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptDataReference>>>,
+	output_arities: &BTreeMap<TypeScriptOperationId, usize>,
+	subgraph_runtime_requirements: &BTreeMap<u64, bool>,
+) {
+	let inputs = function
+		.subgraph_invocations
+		.iter()
+		.find(|invocation| invocation.operation == operation.id)
+		.map(|invocation| {
+			invocation
+				.inputs
+				.values()
+				.map(|index| {
+					data_input_expression(
+						operation.id,
+						usize::from(*index),
+						data_inputs,
+						output_arities,
+					)
+				})
+				.collect::<Vec<_>>()
+		})
+		.unwrap_or_default();
+	let mut arguments = inputs;
+	if subgraph_runtime_requirements
+		.get(&id)
+		.copied()
+		.unwrap_or(false)
+	{
+		arguments.push("runtime".to_string());
+	}
+	let invocation = format!("subgraph_{id}({})", arguments.join(", "));
+	let invocation = if operation.async_kind == AsyncKind::ASYNC {
+		format!("await {invocation}")
+	} else {
+		invocation
+	};
+	if operation.output_types.is_empty() {
+		source.push_str("        ");
+		source.push_str(&invocation);
+		source.push_str(";\n");
+	} else {
+		source.push_str("        ");
+		source.push_str(&operation_variable(operation.id));
+		source.push_str(" = ");
+		source.push_str(&invocation);
+		source.push_str(";\n");
+	}
+}
+
+fn render_subgraph_return(
+	source: &mut String,
+	function: &TypeScriptFunction,
+	output_arities: &BTreeMap<TypeScriptOperationId, usize>,
+	indent: &str,
+) {
+	let Some(reference) = function.subgraph_output else {
+		return;
+	};
+	source.push_str(indent);
+	source.push_str("return ");
+	source.push_str(&render_data_reference(
+		TypeScriptDataReference::OPERATION(reference),
+		output_arities,
+	));
+	source.push_str(";\n");
 }
 
 fn render_operation_comments(source: &mut String, operation: &TypeScriptOperation, indent: &str) {
@@ -1085,7 +1273,7 @@ fn render_operation_comments(source: &mut String, operation: &TypeScriptOperatio
 fn render_return(
 	source: &mut String,
 	operation: &TypeScriptOperation,
-	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptPortRef>>>,
+	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptDataReference>>>,
 	output_arities: &BTreeMap<TypeScriptOperationId, usize>,
 	indent: &str,
 ) {
@@ -1306,7 +1494,7 @@ fn render_named_operation(
 	source: &mut String,
 	operation: &TypeScriptOperation,
 	name: &str,
-	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptPortRef>>>,
+	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptDataReference>>>,
 	output_arities: &BTreeMap<TypeScriptOperationId, usize>,
 ) {
 	render_named_operation_with_assignment(
@@ -1349,7 +1537,7 @@ fn render_named_operation_with_assignment(
 	source: &mut String,
 	operation: &TypeScriptOperation,
 	name: &str,
-	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptPortRef>>>,
+	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptDataReference>>>,
 	output_arities: &BTreeMap<TypeScriptOperationId, usize>,
 	mutable_assignment: bool,
 ) {
@@ -1382,6 +1570,7 @@ fn render_named_operation_with_assignment(
 				.iter()
 				.map(|input| {
 					input
+						.clone()
 						.map(|input| render_data_reference(input, output_arities))
 						.unwrap_or_else(|| "undefined".to_string())
 				})
@@ -1433,7 +1622,7 @@ fn render_invocation(
 
 fn runtime_invocation(
 	operation: &TypeScriptOperation,
-	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptPortRef>>>,
+	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptDataReference>>>,
 	output_arities: &BTreeMap<TypeScriptOperationId, usize>,
 ) -> Option<String> {
 	let input = |index| data_input_expression(operation.id, index, data_inputs, output_arities);
@@ -1546,13 +1735,17 @@ fn render_operation_output_type(operation: &TypeScriptOperation) -> String {
 fn data_input_expression(
 	operation: TypeScriptOperationId,
 	index: usize,
-	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptPortRef>>>,
+	data_inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptDataReference>>>,
 	output_arities: &BTreeMap<TypeScriptOperationId, usize>,
 ) -> String {
 	data_inputs
 		.get(&operation)
 		.and_then(|inputs| inputs.get(index))
-		.and_then(|input| input.map(|input| render_data_reference(input, output_arities)))
+		.and_then(|input| {
+			input
+				.clone()
+				.map(|input| render_data_reference(input, output_arities))
+		})
 		.unwrap_or_else(|| "undefined".to_string())
 }
 
@@ -1579,13 +1772,21 @@ fn escape_double_quoted(value: &str) -> String {
 
 fn data_inputs(
 	function: &TypeScriptFunction,
-) -> BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptPortRef>>> {
+) -> BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptDataReference>>> {
 	let mut inputs: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
 	for edge in &function.data_edges {
 		inputs
 			.entry(edge.to.node)
 			.or_default()
-			.insert(edge.to.index, edge.from);
+			.insert(edge.to.index, TypeScriptDataReference::OPERATION(edge.from));
+	}
+	if function.kind() == TypeScriptFunctionKind::SUBGRAPH {
+		for (target, parameter) in &function.subgraph_boundary_inputs {
+			inputs.entry(target.node()).or_default().insert(
+				target.index(),
+				TypeScriptDataReference::PARAMETER(parameter.clone()),
+			);
+		}
 	}
 	inputs
 		.into_iter()
@@ -1604,11 +1805,11 @@ fn data_inputs(
 
 fn first_data_input(
 	operation: TypeScriptOperationId,
-	inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptPortRef>>>,
-) -> Option<TypeScriptPortRef> {
+	inputs: &BTreeMap<TypeScriptOperationId, Vec<Option<TypeScriptDataReference>>>,
+) -> Option<TypeScriptDataReference> {
 	inputs
 		.get(&operation)
-		.and_then(|values| values.iter().flatten().next().copied())
+		.and_then(|values| values.iter().flatten().next().cloned())
 }
 
 fn output_arities(function: &TypeScriptFunction) -> BTreeMap<TypeScriptOperationId, usize> {
@@ -1620,14 +1821,19 @@ fn output_arities(function: &TypeScriptFunction) -> BTreeMap<TypeScriptOperation
 }
 
 fn render_data_reference(
-	port: TypeScriptPortRef,
+	reference: TypeScriptDataReference,
 	output_arities: &BTreeMap<TypeScriptOperationId, usize>,
 ) -> String {
-	let variable = operation_variable(port.node());
-	if output_arities.get(&port.node()).copied().unwrap_or(1) > 1 {
-		format!("{variable}[{}]", port.index())
-	} else {
-		variable
+	match reference {
+		TypeScriptDataReference::PARAMETER(name) => name,
+		TypeScriptDataReference::OPERATION(port) => {
+			let variable = operation_variable(port.node());
+			if output_arities.get(&port.node()).copied().unwrap_or(1) > 1 {
+				format!("{variable}[{}]", port.index())
+			} else {
+				variable
+			}
+		}
 	}
 }
 
@@ -2831,6 +3037,163 @@ mod tests {
 			.unwrap();
 		assert!(source.contains("await subgraph_9();"));
 		assert!(source.contains("export async function subgraph_9(): Promise<void>"));
+	}
+
+	#[test]
+	fn renders_typed_subgraph_argument_bindings() {
+		let mut builder = IRBuilder::new();
+		builder
+			.add_node(IRNode {
+				id: krunt_ir::IrNodeId(1),
+				op: IROp::ENTRY {
+					name: OperationId::new("start").unwrap(),
+				},
+				input_types: Vec::new(),
+				output_types: vec![TypeId::new("Request").unwrap()],
+				async_kind: AsyncKind::ASYNC,
+				effects: Vec::new(),
+				attributes: BTreeMap::new(),
+				returns: false,
+				source: SourceMap::node(GraphNodeId(10)),
+			})
+			.unwrap();
+		builder
+			.add_node(IRNode {
+				id: krunt_ir::IrNodeId(2),
+				op: IROp::SUBGRAPH {
+					id: krunt_ir::GraphSubgraphId(9),
+				},
+				input_types: vec![TypeId::new("Request").unwrap()],
+				output_types: vec![TypeId::new("Response").unwrap()],
+				async_kind: AsyncKind::ASYNC,
+				effects: Vec::new(),
+				attributes: BTreeMap::new(),
+				returns: false,
+				source: SourceMap::node(GraphNodeId(20)),
+			})
+			.unwrap();
+		builder
+			.add_node(IRNode {
+				id: krunt_ir::IrNodeId(3),
+				op: IROp::OPERATION {
+					name: OperationId::new("body").unwrap(),
+				},
+				input_types: vec![TypeId::new("Request").unwrap()],
+				output_types: vec![TypeId::new("Response").unwrap()],
+				async_kind: AsyncKind::ASYNC,
+				effects: Vec::new(),
+				attributes: BTreeMap::new(),
+				returns: false,
+				source: SourceMap::node(GraphNodeId(30)),
+			})
+			.unwrap();
+		builder
+			.add_control_edge(ControlEdge {
+				from: PortRef {
+					node: krunt_ir::IrNodeId(1),
+					index: 0,
+				},
+				to: PortRef {
+					node: krunt_ir::IrNodeId(2),
+					index: 0,
+				},
+			})
+			.unwrap();
+		builder
+			.add_data_edge(DataEdge {
+				from: PortRef {
+					node: krunt_ir::IrNodeId(1),
+					index: 0,
+				},
+				to: PortRef {
+					node: krunt_ir::IrNodeId(2),
+					index: 0,
+				},
+			})
+			.unwrap();
+		builder
+			.add_subgraph(krunt_ir::IRSubgraph {
+				id: krunt_ir::GraphSubgraphId(9),
+				nodes: vec![krunt_ir::IrNodeId(3)],
+				inputs: vec![
+					krunt_ir::IRSubgraphBoundary {
+						port: krunt_ir::GraphPortId(91),
+						target: PortRef {
+							node: krunt_ir::IrNodeId(3),
+							index: 0,
+						},
+						kind: krunt_ir::SubgraphBoundaryKind::EXECUTION,
+						type_id: None,
+					},
+					krunt_ir::IRSubgraphBoundary {
+						port: krunt_ir::GraphPortId(93),
+						target: PortRef {
+							node: krunt_ir::IrNodeId(3),
+							index: 0,
+						},
+						kind: krunt_ir::SubgraphBoundaryKind::DATA,
+						type_id: Some(TypeId::new("Request").unwrap()),
+					},
+				],
+				outputs: vec![
+					krunt_ir::IRSubgraphBoundary {
+						port: krunt_ir::GraphPortId(92),
+						target: PortRef {
+							node: krunt_ir::IrNodeId(3),
+							index: 0,
+						},
+						kind: krunt_ir::SubgraphBoundaryKind::EXECUTION,
+						type_id: None,
+					},
+					krunt_ir::IRSubgraphBoundary {
+						port: krunt_ir::GraphPortId(94),
+						target: PortRef {
+							node: krunt_ir::IrNodeId(3),
+							index: 0,
+						},
+						kind: krunt_ir::SubgraphBoundaryKind::DATA,
+						type_id: Some(TypeId::new("Response").unwrap()),
+					},
+				],
+			})
+			.unwrap();
+		builder
+			.add_subgraph_invocation(krunt_ir::IRSubgraphInvocation {
+				node: GraphNodeId(20),
+				ir_node: krunt_ir::IrNodeId(2),
+				target: krunt_ir::GraphSubgraphId(9),
+				inputs: vec![krunt_ir::IRSubgraphBinding {
+					port: krunt_ir::GraphPortId(21),
+					invocation_port: PortRef {
+						node: krunt_ir::IrNodeId(2),
+						index: 0,
+					},
+					boundary: krunt_ir::GraphPortId(93),
+					type_id: TypeId::new("Request").unwrap(),
+				}],
+				outputs: vec![krunt_ir::IRSubgraphBinding {
+					port: krunt_ir::GraphPortId(22),
+					invocation_port: PortRef {
+						node: krunt_ir::IrNodeId(2),
+						index: 0,
+					},
+					boundary: krunt_ir::GraphPortId(94),
+					type_id: TypeId::new("Response").unwrap(),
+				}],
+			})
+			.unwrap();
+
+		let source = TypeScriptSourceRenderer::render_program(
+			&TypeScriptBackend::lower_graph(&builder.build().unwrap()).unwrap(),
+		)
+		.unwrap()
+		.remove("generated.ts")
+		.unwrap();
+		assert!(source.contains("await subgraph_9(operation_1);"));
+		assert!(source.contains(
+			"export async function subgraph_9(subgraph_input_93: Request): Promise<Response>"
+		));
+		assert!(source.contains("return operation_3;"));
 	}
 
 	#[test]
