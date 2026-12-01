@@ -208,7 +208,7 @@ silently repair missing contract facts.
 ### BL-032 — Semantic-preserving optimization suite
 
 - `[x]` Implement dependency pruning with effect and source-map preservation.
-- `[ ]` Implement safe subgraph flattening/inlining with recursion guards.
+- `[x]` Implement safe subgraph flattening/inlining with recursion guards.
 - `[ ]` Extend constant folding only for proven pure operations.
 - `[ ]` Evaluate common-subgraph elimination, scheduling, parallelization, and
   memoization only after capability/effect proofs and pass contracts exist.

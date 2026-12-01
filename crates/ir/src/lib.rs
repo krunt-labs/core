@@ -5,7 +5,7 @@
 //! that multiple generators can consume.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Attribute written by the compiler when a semantic contract explicitly
@@ -428,6 +428,7 @@ impl std::error::Error for IRLoadError {}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BuildError {
 	INVALID_CONSTANT_NODE(IrNodeId),
+	SUBGRAPH_INLINING_NODE_ID_EXHAUSTED,
 	DuplicateNode(IrNodeId),
 	DuplicateSubgraph(GraphSubgraphId),
 	MissingNode(IrNodeId),
@@ -739,6 +740,18 @@ pub struct DependencyPruningReport {
 	removed_nodes: Vec<IrNodeId>,
 }
 
+/// Report from deterministic, conservative subgraph inlining.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SubgraphInliningReport {
+	inlined_invocations: Vec<IrNodeId>,
+}
+
+impl SubgraphInliningReport {
+	pub fn inlined_invocations(&self) -> &[IrNodeId] {
+		&self.inlined_invocations
+	}
+}
+
 /// Report from deterministic constant-control-flow folding.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ConstantFoldReport {
@@ -885,6 +898,425 @@ impl DependencyPruningReport {
 	pub fn removed_nodes(&self) -> &[IrNodeId] {
 		&self.removed_nodes
 	}
+}
+
+/// Inline safe leaf subgraph calls while retaining source and boundary
+/// traceability.
+///
+/// The first inlining slice is deliberately conservative. It only considers a
+/// top-level call to a non-recursive leaf subgraph with one execution input and
+/// one execution output. Typed data boundaries are supported through the
+/// invocation's explicit bindings. Calls with nested subgraph calls, multiple
+/// execution boundaries, ambiguous data edges, or recursion are left intact.
+/// Every successful rewrite is rebuilt through `IRBuilder`, so the result is
+/// validated and deterministic.
+pub fn inline_non_recursive_subgraphs(
+	mut graph: IRGraph,
+) -> Result<(IRGraph, SubgraphInliningReport), BuildError> {
+	let mut inlined_invocations = Vec::new();
+	while let Some(candidate) = find_inline_candidate(&graph) {
+		inline_subgraph_invocation(&mut graph, &candidate)?;
+		inlined_invocations.push(candidate.invocation.ir_node);
+	}
+
+	Ok((
+		graph,
+		SubgraphInliningReport {
+			inlined_invocations,
+		},
+	))
+}
+
+#[derive(Clone)]
+struct SubgraphInliningCandidate {
+	invocation: IRSubgraphInvocation,
+	subgraph: IRSubgraph,
+}
+
+fn find_inline_candidate(graph: &IRGraph) -> Option<SubgraphInliningCandidate> {
+	let subgraph_members: BTreeMap<_, _> = graph
+		.subgraphs
+		.iter()
+		.flat_map(|subgraph| {
+			subgraph
+				.nodes
+				.iter()
+				.copied()
+				.map(move |node| (node, subgraph.id))
+		})
+		.collect();
+	let invocations: BTreeMap<_, _> = graph
+		.subgraph_invocations
+		.iter()
+		.map(|invocation| (invocation.ir_node, invocation))
+		.collect();
+
+	for node in &graph.nodes {
+		let IROp::SUBGRAPH { id: target } = node.op else {
+			continue;
+		};
+		if subgraph_members.contains_key(&node.id) {
+			continue;
+		}
+		let Some(subgraph) = graph
+			.subgraphs
+			.iter()
+			.find(|subgraph| subgraph.id == target)
+		else {
+			continue;
+		};
+		let invocation = invocations
+			.get(&node.id)
+			.map(|invocation| (*invocation).clone())
+			.unwrap_or(IRSubgraphInvocation {
+				node: match node.source.primary {
+					GraphElementId::NODE(node) => node,
+					_ => GraphNodeId(0),
+				},
+				ir_node: node.id,
+				target,
+				inputs: Vec::new(),
+				outputs: Vec::new(),
+			});
+		if invocation.target != target
+			|| !has_single_execution_boundary(subgraph)
+			|| subgraph
+				.nodes
+				.iter()
+				.filter_map(|id| graph.node(*id))
+				.any(|body_node| matches!(body_node.op, IROp::SUBGRAPH { .. }))
+			|| subgraph_is_recursive(graph, target)
+			|| subgraph.nodes.iter().any(|id| {
+				graph
+					.subgraphs
+					.iter()
+					.filter(|other| other.id != target)
+					.any(|other| other.nodes.contains(id))
+			}) {
+			continue;
+		}
+		if !has_only_internal_body_edges(graph, subgraph)
+			|| !has_supported_data_bindings(graph, node.id, subgraph, &invocation)
+		{
+			continue;
+		}
+
+		return Some(SubgraphInliningCandidate {
+			invocation,
+			subgraph: subgraph.clone(),
+		});
+	}
+
+	None
+}
+
+fn has_single_execution_boundary(subgraph: &IRSubgraph) -> bool {
+	subgraph
+		.inputs
+		.iter()
+		.filter(|boundary| boundary.kind == SubgraphBoundaryKind::EXECUTION)
+		.count()
+		== 1 && subgraph
+		.outputs
+		.iter()
+		.filter(|boundary| boundary.kind == SubgraphBoundaryKind::EXECUTION)
+		.count()
+		== 1
+}
+
+fn subgraph_is_recursive(graph: &IRGraph, root: GraphSubgraphId) -> bool {
+	fn visit(
+		graph: &IRGraph,
+		current: GraphSubgraphId,
+		visiting: &mut BTreeSet<GraphSubgraphId>,
+		visited: &mut BTreeSet<GraphSubgraphId>,
+	) -> bool {
+		if !visiting.insert(current) {
+			return true;
+		}
+		let Some(subgraph) = graph
+			.subgraphs
+			.iter()
+			.find(|subgraph| subgraph.id == current)
+		else {
+			visiting.remove(&current);
+			return false;
+		};
+		for child in subgraph
+			.nodes
+			.iter()
+			.filter_map(|id| graph.node(*id))
+			.filter_map(|node| match node.op {
+				IROp::SUBGRAPH { id } => Some(id),
+				_ => None,
+			}) {
+			if visiting.contains(&child)
+				|| (!visited.contains(&child) && visit(graph, child, visiting, visited))
+			{
+				return true;
+			}
+		}
+		visiting.remove(&current);
+		visited.insert(current);
+		false
+	}
+
+	visit(graph, root, &mut BTreeSet::new(), &mut BTreeSet::new())
+}
+
+fn has_only_internal_body_edges(graph: &IRGraph, subgraph: &IRSubgraph) -> bool {
+	let body: BTreeSet<_> = subgraph.nodes.iter().copied().collect();
+	graph.control_edges.iter().all(|edge| {
+		(!body.contains(&edge.from.node) && !body.contains(&edge.to.node))
+			|| (body.contains(&edge.from.node) && body.contains(&edge.to.node))
+	}) && graph.data_edges.iter().all(|edge| {
+		(!body.contains(&edge.from.node) && !body.contains(&edge.to.node))
+			|| (body.contains(&edge.from.node) && body.contains(&edge.to.node))
+	})
+}
+
+fn has_supported_data_bindings(
+	graph: &IRGraph,
+	invocation_node: IrNodeId,
+	subgraph: &IRSubgraph,
+	invocation: &IRSubgraphInvocation,
+) -> bool {
+	let input_ports: BTreeSet<_> = invocation
+		.inputs
+		.iter()
+		.map(|binding| binding.invocation_port)
+		.collect();
+	let output_ports: BTreeSet<_> = invocation
+		.outputs
+		.iter()
+		.map(|binding| binding.invocation_port)
+		.collect();
+	let input_boundaries: BTreeMap<_, _> = subgraph
+		.inputs
+		.iter()
+		.filter(|boundary| boundary.kind == SubgraphBoundaryKind::DATA)
+		.map(|boundary| (boundary.port, boundary))
+		.collect();
+	let output_boundaries: BTreeMap<_, _> = subgraph
+		.outputs
+		.iter()
+		.filter(|boundary| boundary.kind == SubgraphBoundaryKind::DATA)
+		.map(|boundary| (boundary.port, boundary))
+		.collect();
+	if invocation
+		.inputs
+		.iter()
+		.any(|binding| !input_boundaries.contains_key(&binding.boundary))
+		|| invocation
+			.outputs
+			.iter()
+			.any(|binding| !output_boundaries.contains_key(&binding.boundary))
+		|| input_boundaries.keys().any(|port| {
+			!invocation
+				.inputs
+				.iter()
+				.any(|binding| binding.boundary == *port)
+		}) || output_boundaries.keys().any(|port| {
+		!invocation
+			.outputs
+			.iter()
+			.any(|binding| binding.boundary == *port)
+	}) {
+		return false;
+	}
+
+	graph.data_edges.iter().all(|edge| {
+		if edge.to.node == invocation_node {
+			input_ports.contains(&edge.to)
+		} else if edge.from.node == invocation_node {
+			output_ports.contains(&edge.from)
+		} else {
+			true
+		}
+	}) && !graph
+		.data_edges
+		.iter()
+		.any(|edge| edge.from.node == invocation_node && edge.to.node == invocation_node)
+		&& !graph
+			.control_edges
+			.iter()
+			.any(|edge| edge.from.node == invocation_node && edge.to.node == invocation_node)
+}
+
+fn inline_subgraph_invocation(
+	graph: &mut IRGraph,
+	candidate: &SubgraphInliningCandidate,
+) -> Result<(), BuildError> {
+	let call_id = candidate.invocation.ir_node;
+	let body_ids: BTreeSet<_> = candidate.subgraph.nodes.iter().copied().collect();
+	let mut next_id = graph
+		.nodes
+		.iter()
+		.map(|node| node.id)
+		.max()
+		.unwrap_or(IrNodeId(0));
+	let mut clone_ids = BTreeMap::new();
+	for body_id in &candidate.subgraph.nodes {
+		next_id = IrNodeId(
+			next_id
+				.0
+				.checked_add(1)
+				.ok_or(BuildError::SUBGRAPH_INLINING_NODE_ID_EXHAUSTED)?,
+		);
+		clone_ids.insert(*body_id, next_id);
+	}
+
+	let call_source = graph
+		.node(call_id)
+		.expect("inlining candidate call exists")
+		.source
+		.clone();
+	let call_sources = std::iter::once(call_source.primary)
+		.chain(call_source.related.iter().copied())
+		.collect::<Vec<_>>();
+	let clone_port = |port: PortRef| PortRef {
+		node: clone_ids[&port.node],
+		index: port.index,
+	};
+	let execution_input = candidate
+		.subgraph
+		.inputs
+		.iter()
+		.find(|boundary| boundary.kind == SubgraphBoundaryKind::EXECUTION)
+		.expect("candidate has one execution input")
+		.target;
+	let execution_output = candidate
+		.subgraph
+		.outputs
+		.iter()
+		.find(|boundary| boundary.kind == SubgraphBoundaryKind::EXECUTION)
+		.expect("candidate has one execution output")
+		.target;
+	let data_inputs: BTreeMap<_, _> = candidate
+		.invocation
+		.inputs
+		.iter()
+		.filter_map(|binding| {
+			candidate
+				.subgraph
+				.inputs
+				.iter()
+				.find(|boundary| boundary.port == binding.boundary)
+				.map(|boundary| (binding.invocation_port, clone_port(boundary.target)))
+		})
+		.collect();
+	let data_outputs: BTreeMap<_, _> = candidate
+		.invocation
+		.outputs
+		.iter()
+		.filter_map(|binding| {
+			candidate
+				.subgraph
+				.outputs
+				.iter()
+				.find(|boundary| boundary.port == binding.boundary)
+				.map(|boundary| (binding.invocation_port, clone_port(boundary.target)))
+		})
+		.collect();
+
+	let mut builder = IRBuilder::new();
+	let remaining_invocations: Vec<_> = graph
+		.subgraph_invocations
+		.iter()
+		.filter(|invocation| invocation.ir_node != call_id)
+		.cloned()
+		.collect();
+	let remaining_target_reference = graph.nodes.iter().any(|node| {
+		if node.id == call_id {
+			return false;
+		}
+		matches!(node.op, IROp::SUBGRAPH { id } if id == candidate.subgraph.id)
+	}) || remaining_invocations
+		.iter()
+		.any(|invocation| invocation.target == candidate.subgraph.id);
+
+	for node in &graph.nodes {
+		if node.id == call_id || (!remaining_target_reference && body_ids.contains(&node.id)) {
+			continue;
+		}
+		builder.add_node(node.clone())?;
+	}
+	for body_id in &candidate.subgraph.nodes {
+		let mut node = graph
+			.node(*body_id)
+			.expect("validated subgraph member exists")
+			.clone();
+		node.id = clone_ids[body_id];
+		node.source = node.source.with_related(call_sources.clone());
+		builder.add_node(node)?;
+	}
+
+	let mut control_edges = BTreeSet::new();
+	for edge in &graph.control_edges {
+		if body_ids.contains(&edge.from.node) || body_ids.contains(&edge.to.node) {
+			control_edges.insert(ControlEdge {
+				from: clone_port(edge.from),
+				to: clone_port(edge.to),
+			});
+		} else if edge.to.node == call_id {
+			control_edges.insert(ControlEdge {
+				from: edge.from,
+				to: clone_port(execution_input),
+			});
+		} else if edge.from.node == call_id {
+			control_edges.insert(ControlEdge {
+				from: clone_port(execution_output),
+				to: edge.to,
+			});
+		} else {
+			control_edges.insert(*edge);
+		}
+	}
+	for edge in control_edges {
+		builder.add_control_edge(edge)?;
+	}
+
+	let mut data_edges = BTreeSet::new();
+	for edge in &graph.data_edges {
+		if body_ids.contains(&edge.from.node) || body_ids.contains(&edge.to.node) {
+			data_edges.insert(DataEdge {
+				from: clone_port(edge.from),
+				to: clone_port(edge.to),
+			});
+		} else if edge.to.node == call_id {
+			if let Some(target) = data_inputs.get(&edge.to) {
+				data_edges.insert(DataEdge {
+					from: edge.from,
+					to: *target,
+				});
+			}
+		} else if edge.from.node == call_id {
+			if let Some(source) = data_outputs.get(&edge.from) {
+				data_edges.insert(DataEdge {
+					from: *source,
+					to: edge.to,
+				});
+			}
+		} else {
+			data_edges.insert(*edge);
+		}
+	}
+	for edge in data_edges {
+		builder.add_data_edge(edge)?;
+	}
+
+	for subgraph in &graph.subgraphs {
+		if !remaining_target_reference && subgraph.id == candidate.subgraph.id {
+			continue;
+		}
+		builder.add_subgraph(subgraph.clone())?;
+	}
+	for invocation in remaining_invocations {
+		builder.add_subgraph_invocation(invocation)?;
+	}
+
+	*graph = builder.build()?;
+	Ok(())
 }
 
 /// Remove explicitly pure execution steps whose data outputs are unused.
@@ -1484,6 +1916,385 @@ mod tests {
 			.unwrap();
 
 		assert_eq!(first.build().unwrap(), second.build().unwrap());
+	}
+
+	#[test]
+	fn inlines_a_leaf_subgraph_and_preserves_invocation_traceability() {
+		let mut builder = IRBuilder::new();
+		builder.add_node(entry_operation("route", 1, 10)).unwrap();
+		let mut call = operation("call", 2, 20, &[], &[]);
+		call.op = IROp::SUBGRAPH {
+			id: GraphSubgraphId(40),
+		};
+		builder.add_node(call).unwrap();
+		builder
+			.add_node(operation("response", 3, 30, &[], &[]))
+			.unwrap();
+		builder
+			.add_node(operation("subgraph_entry", 4, 40, &[], &[]))
+			.unwrap();
+		builder
+			.add_node(operation("subgraph_exit", 5, 50, &[], &[]))
+			.unwrap();
+		for (from, to) in [(1, 2), (2, 3), (4, 5)] {
+			builder
+				.add_control_edge(ControlEdge {
+					from: PortRef {
+						node: IrNodeId(from),
+						index: 0,
+					},
+					to: PortRef {
+						node: IrNodeId(to),
+						index: 0,
+					},
+				})
+				.unwrap();
+		}
+		builder
+			.add_subgraph(IRSubgraph {
+				id: GraphSubgraphId(40),
+				nodes: vec![IrNodeId(4), IrNodeId(5)],
+				inputs: vec![IRSubgraphBoundary {
+					port: GraphPortId(401),
+					target: PortRef {
+						node: IrNodeId(4),
+						index: 0,
+					},
+					kind: SubgraphBoundaryKind::EXECUTION,
+					type_id: None,
+				}],
+				outputs: vec![IRSubgraphBoundary {
+					port: GraphPortId(402),
+					target: PortRef {
+						node: IrNodeId(5),
+						index: 0,
+					},
+					kind: SubgraphBoundaryKind::EXECUTION,
+					type_id: None,
+				}],
+			})
+			.unwrap();
+		builder
+			.add_subgraph_invocation(IRSubgraphInvocation {
+				node: GraphNodeId(20),
+				ir_node: IrNodeId(2),
+				target: GraphSubgraphId(40),
+				inputs: Vec::new(),
+				outputs: Vec::new(),
+			})
+			.unwrap();
+
+		let (inlined, report) = inline_non_recursive_subgraphs(builder.build().unwrap()).unwrap();
+
+		assert_eq!(report.inlined_invocations(), &[IrNodeId(2)]);
+		assert!(inlined.subgraphs().is_empty());
+		assert!(inlined.subgraph_invocations().is_empty());
+		assert!(inlined.node(IrNodeId(2)).is_none());
+		assert_eq!(
+			inlined
+				.nodes()
+				.iter()
+				.map(|node| node.id)
+				.collect::<Vec<_>>(),
+			[IrNodeId(1), IrNodeId(3), IrNodeId(6), IrNodeId(7)]
+		);
+		assert_eq!(
+			inlined.control_edges(),
+			[
+				ControlEdge {
+					from: PortRef {
+						node: IrNodeId(1),
+						index: 0,
+					},
+					to: PortRef {
+						node: IrNodeId(6),
+						index: 0,
+					},
+				},
+				ControlEdge {
+					from: PortRef {
+						node: IrNodeId(6),
+						index: 0,
+					},
+					to: PortRef {
+						node: IrNodeId(7),
+						index: 0,
+					},
+				},
+				ControlEdge {
+					from: PortRef {
+						node: IrNodeId(7),
+						index: 0,
+					},
+					to: PortRef {
+						node: IrNodeId(3),
+						index: 0,
+					},
+				},
+			]
+		);
+		assert_eq!(
+			inlined.node(IrNodeId(6)).unwrap().source.related,
+			[GraphElementId::NODE(GraphNodeId(20))]
+		);
+
+		let (again, second_report) = inline_non_recursive_subgraphs(inlined.clone()).unwrap();
+		assert!(second_report.inlined_invocations().is_empty());
+		assert_eq!(again, inlined);
+	}
+
+	#[test]
+	fn rewires_typed_subgraph_data_bindings_when_inlining() {
+		let mut builder = IRBuilder::new();
+		builder
+			.add_node(operation("producer", 1, 10, &[], &["String"]))
+			.unwrap();
+		let mut call = operation("call", 2, 20, &["String"], &["String"]);
+		call.op = IROp::SUBGRAPH {
+			id: GraphSubgraphId(40),
+		};
+		builder.add_node(call).unwrap();
+		builder
+			.add_node(operation("consumer", 3, 30, &["String"], &[]))
+			.unwrap();
+		builder
+			.add_node(operation(
+				"subgraph_transform",
+				4,
+				40,
+				&["String"],
+				&["String"],
+			))
+			.unwrap();
+		builder
+			.add_node(operation(
+				"subgraph_output",
+				5,
+				50,
+				&["String"],
+				&["String"],
+			))
+			.unwrap();
+		for (from, to) in [(1, 2), (2, 3), (4, 5)] {
+			builder
+				.add_control_edge(ControlEdge {
+					from: PortRef {
+						node: IrNodeId(from),
+						index: 0,
+					},
+					to: PortRef {
+						node: IrNodeId(to),
+						index: 0,
+					},
+				})
+				.unwrap();
+		}
+		for (from, to) in [(1, 2), (2, 3), (4, 5)] {
+			builder
+				.add_data_edge(DataEdge {
+					from: PortRef {
+						node: IrNodeId(from),
+						index: 0,
+					},
+					to: PortRef {
+						node: IrNodeId(to),
+						index: 0,
+					},
+				})
+				.unwrap();
+		}
+		builder
+			.add_subgraph(IRSubgraph {
+				id: GraphSubgraphId(40),
+				nodes: vec![IrNodeId(4), IrNodeId(5)],
+				inputs: vec![
+					IRSubgraphBoundary {
+						port: GraphPortId(401),
+						target: PortRef {
+							node: IrNodeId(4),
+							index: 0,
+						},
+						kind: SubgraphBoundaryKind::EXECUTION,
+						type_id: None,
+					},
+					IRSubgraphBoundary {
+						port: GraphPortId(403),
+						target: PortRef {
+							node: IrNodeId(4),
+							index: 0,
+						},
+						kind: SubgraphBoundaryKind::DATA,
+						type_id: Some(TypeId::new("String").unwrap()),
+					},
+				],
+				outputs: vec![
+					IRSubgraphBoundary {
+						port: GraphPortId(402),
+						target: PortRef {
+							node: IrNodeId(5),
+							index: 0,
+						},
+						kind: SubgraphBoundaryKind::EXECUTION,
+						type_id: None,
+					},
+					IRSubgraphBoundary {
+						port: GraphPortId(404),
+						target: PortRef {
+							node: IrNodeId(5),
+							index: 0,
+						},
+						kind: SubgraphBoundaryKind::DATA,
+						type_id: Some(TypeId::new("String").unwrap()),
+					},
+				],
+			})
+			.unwrap();
+		builder
+			.add_subgraph_invocation(IRSubgraphInvocation {
+				node: GraphNodeId(20),
+				ir_node: IrNodeId(2),
+				target: GraphSubgraphId(40),
+				inputs: vec![IRSubgraphBinding {
+					port: GraphPortId(201),
+					invocation_port: PortRef {
+						node: IrNodeId(2),
+						index: 0,
+					},
+					boundary: GraphPortId(403),
+					type_id: TypeId::new("String").unwrap(),
+				}],
+				outputs: vec![IRSubgraphBinding {
+					port: GraphPortId(202),
+					invocation_port: PortRef {
+						node: IrNodeId(2),
+						index: 0,
+					},
+					boundary: GraphPortId(404),
+					type_id: TypeId::new("String").unwrap(),
+				}],
+			})
+			.unwrap();
+
+		let (inlined, report) = inline_non_recursive_subgraphs(builder.build().unwrap()).unwrap();
+
+		assert_eq!(report.inlined_invocations(), &[IrNodeId(2)]);
+		assert_eq!(
+			inlined.data_edges(),
+			[
+				DataEdge {
+					from: PortRef {
+						node: IrNodeId(1),
+						index: 0,
+					},
+					to: PortRef {
+						node: IrNodeId(6),
+						index: 0,
+					},
+				},
+				DataEdge {
+					from: PortRef {
+						node: IrNodeId(6),
+						index: 0,
+					},
+					to: PortRef {
+						node: IrNodeId(7),
+						index: 0,
+					},
+				},
+				DataEdge {
+					from: PortRef {
+						node: IrNodeId(7),
+						index: 0,
+					},
+					to: PortRef {
+						node: IrNodeId(3),
+						index: 0,
+					},
+				},
+			]
+		);
+	}
+
+	#[test]
+	fn leaves_recursive_subgraph_calls_untouched() {
+		let mut recursive_call = operation("recursive", 4, 40, &[], &[]);
+		recursive_call.op = IROp::SUBGRAPH {
+			id: GraphSubgraphId(40),
+		};
+		let mut builder = IRBuilder::new();
+		builder.add_node(entry_operation("route", 1, 10)).unwrap();
+		let mut call = operation("call", 2, 20, &[], &[]);
+		call.op = IROp::SUBGRAPH {
+			id: GraphSubgraphId(40),
+		};
+		builder.add_node(call).unwrap();
+		builder
+			.add_node(operation("response", 3, 30, &[], &[]))
+			.unwrap();
+		builder.add_node(recursive_call).unwrap();
+		builder
+			.add_control_edge(ControlEdge {
+				from: PortRef {
+					node: IrNodeId(1),
+					index: 0,
+				},
+				to: PortRef {
+					node: IrNodeId(2),
+					index: 0,
+				},
+			})
+			.unwrap();
+		builder
+			.add_control_edge(ControlEdge {
+				from: PortRef {
+					node: IrNodeId(2),
+					index: 0,
+				},
+				to: PortRef {
+					node: IrNodeId(3),
+					index: 0,
+				},
+			})
+			.unwrap();
+		builder
+			.add_subgraph(IRSubgraph {
+				id: GraphSubgraphId(40),
+				nodes: vec![IrNodeId(4)],
+				inputs: vec![IRSubgraphBoundary {
+					port: GraphPortId(401),
+					target: PortRef {
+						node: IrNodeId(4),
+						index: 0,
+					},
+					kind: SubgraphBoundaryKind::EXECUTION,
+					type_id: None,
+				}],
+				outputs: vec![IRSubgraphBoundary {
+					port: GraphPortId(402),
+					target: PortRef {
+						node: IrNodeId(4),
+						index: 0,
+					},
+					kind: SubgraphBoundaryKind::EXECUTION,
+					type_id: None,
+				}],
+			})
+			.unwrap();
+		builder
+			.add_subgraph_invocation(IRSubgraphInvocation {
+				node: GraphNodeId(20),
+				ir_node: IrNodeId(2),
+				target: GraphSubgraphId(40),
+				inputs: Vec::new(),
+				outputs: Vec::new(),
+			})
+			.unwrap();
+
+		let original = builder.build().unwrap();
+		let (result, report) = inline_non_recursive_subgraphs(original.clone()).unwrap();
+
+		assert!(report.inlined_invocations().is_empty());
+		assert_eq!(result, original);
 	}
 
 	#[test]
