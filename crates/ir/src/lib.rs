@@ -13,6 +13,11 @@ use std::fmt;
 pub const IR_PURITY_ATTRIBUTE: &str = "krunt.ir.purity";
 pub const IR_PURE_VALUE: &str = "PURE";
 
+/// Attribute written by a semantic plugin when an operation has a proven,
+/// target-neutral constant-folding rule.
+pub const IR_CONSTANT_FOLD_ATTRIBUTE: &str = "krunt.ir.constant_fold";
+pub const IR_IDENTITY_FOLD_VALUE: &str = "IDENTITY";
+
 /// Stable identifier of a graph node in the user's source document.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct GraphNodeId(pub u64);
@@ -764,20 +769,31 @@ impl ConstantFoldReport {
 	}
 }
 
-/// Fold branch and loop control flow whose boolean condition is a constant.
+/// Fold proven constant control flow and pure identity operations.
 ///
-/// The pass only rewrites explicit `CONSTANT(Boolean)` data producers. It does
-/// not infer purity from arbitrary operation attributes, and it skips control
-/// nodes inside subgraphs until boundary-aware folding is implemented. The
-/// returned graph remains validated and deterministic; callers may run
-/// `eliminate_unreachable_nodes` afterward to remove unused constants and dead
-/// branches.
+/// Control flow is folded only from explicit `CONSTANT(Boolean)` data
+/// producers. Operations are folded only when a semantic plugin has declared
+/// both the universal `PURE` guarantee and a supported constant-fold rule. The
+/// first operation rule is `IDENTITY`: a constant data input can bypass the
+/// operation while control and data edges are rewired. Subgraph members and
+/// boundary targets remain protected. The returned graph remains validated and
+/// deterministic; callers may run `eliminate_unreachable_nodes` afterward to
+/// remove unused constants and dead branches.
 pub fn fold_constant_control_flow(
 	mut graph: IRGraph,
 ) -> Result<(IRGraph, ConstantFoldReport), BuildError> {
 	let mut folded_nodes = Vec::new();
 
-	while let Some((control_node, constant_node, condition)) = find_foldable_control_node(&graph) {
+	loop {
+		if let Some((operation_node, constant_edge)) = find_foldable_identity_operation(&graph) {
+			fold_constant_identity_operation(&mut graph, operation_node, constant_edge)?;
+			folded_nodes.push(operation_node);
+			continue;
+		}
+		let Some((control_node, constant_node, condition)) = find_foldable_control_node(&graph)
+		else {
+			break;
+		};
 		let selected_index = if condition { 0 } else { 1 };
 		let selected_targets: Vec<_> = graph
 			.control_edges
@@ -855,6 +871,168 @@ pub fn fold_constant_control_flow(
 	}
 
 	Ok((graph, ConstantFoldReport { folded_nodes }))
+}
+
+fn find_foldable_identity_operation(graph: &IRGraph) -> Option<(IrNodeId, DataEdge)> {
+	let subgraph_nodes: BTreeSet<_> = graph
+		.subgraphs
+		.iter()
+		.flat_map(|subgraph| subgraph.nodes.iter().copied())
+		.collect();
+	let boundary_targets: BTreeSet<_> = graph
+		.subgraphs
+		.iter()
+		.flat_map(|subgraph| {
+			subgraph
+				.inputs
+				.iter()
+				.chain(subgraph.outputs.iter())
+				.map(|boundary| boundary.target.node)
+		})
+		.collect();
+
+	for node in &graph.nodes {
+		if subgraph_nodes.contains(&node.id)
+			|| !matches!(node.op, IROp::OPERATION { .. })
+			|| node.input_types.len() != 1
+			|| node.output_types.len() != 1
+			|| node.input_types[0] != node.output_types[0]
+			|| node.async_kind != AsyncKind::SYNC
+			|| !node.effects.is_empty()
+			|| node.returns
+			|| boundary_targets.contains(&node.id)
+			|| node
+				.attributes
+				.get(IR_PURITY_ATTRIBUTE)
+				.is_none_or(|value| value != IR_PURE_VALUE)
+			|| node
+				.attributes
+				.get(IR_CONSTANT_FOLD_ATTRIBUTE)
+				.is_none_or(|value| value != IR_IDENTITY_FOLD_VALUE)
+		{
+			continue;
+		}
+		let input_edges: Vec<_> = graph
+			.data_edges
+			.iter()
+			.filter(|edge| edge.to.node == node.id)
+			.copied()
+			.collect();
+		if input_edges.len() != 1 || input_edges[0].to.index != 0 {
+			continue;
+		}
+		let constant_edge = input_edges[0];
+		if !matches!(
+			graph.node(constant_edge.from.node).map(|node| &node.op),
+			Some(IROp::CONSTANT { .. })
+		) || !graph
+			.data_edges
+			.iter()
+			.any(|edge| edge.from.node == node.id)
+			|| graph
+				.data_edges
+				.iter()
+				.any(|edge| edge.from.node == node.id && edge.to.node == node.id)
+			|| graph
+				.control_edges
+				.iter()
+				.any(|edge| edge.from.node == node.id && edge.to.node == node.id)
+		{
+			continue;
+		}
+		return Some((node.id, constant_edge));
+	}
+	None
+}
+
+fn fold_constant_identity_operation(
+	graph: &mut IRGraph,
+	operation_node: IrNodeId,
+	constant_edge: DataEdge,
+) -> Result<(), BuildError> {
+	let incoming_control: Vec<_> = graph
+		.control_edges
+		.iter()
+		.filter(|edge| edge.to.node == operation_node)
+		.copied()
+		.collect();
+	let outgoing_control: Vec<_> = graph
+		.control_edges
+		.iter()
+		.filter(|edge| edge.from.node == operation_node)
+		.copied()
+		.collect();
+	let outgoing_data: Vec<_> = graph
+		.data_edges
+		.iter()
+		.filter(|edge| edge.from.node == operation_node)
+		.copied()
+		.collect();
+	let folded_source = graph
+		.node(operation_node)
+		.expect("foldable identity operation exists")
+		.source
+		.primary;
+	let constant_source = graph
+		.node(constant_edge.from.node)
+		.expect("identity input constant exists")
+		.source
+		.primary;
+	let related_targets: BTreeSet<_> = outgoing_control
+		.iter()
+		.map(|edge| edge.to.node)
+		.chain(outgoing_data.iter().map(|edge| edge.to.node))
+		.collect();
+
+	let mut builder = IRBuilder::new();
+	for node in &graph.nodes {
+		if node.id == operation_node {
+			continue;
+		}
+		let mut node = node.clone();
+		if related_targets.contains(&node.id) {
+			node.source = node
+				.source
+				.clone()
+				.with_related([folded_source, constant_source]);
+		}
+		builder.add_node(node)?;
+	}
+	for edge in &graph.control_edges {
+		if edge.from.node == operation_node || edge.to.node == operation_node {
+			continue;
+		}
+		builder.add_control_edge(*edge)?;
+	}
+	for incoming in &incoming_control {
+		for outgoing in &outgoing_control {
+			builder.add_control_edge(ControlEdge {
+				from: incoming.from,
+				to: outgoing.to,
+			})?;
+		}
+	}
+	for edge in &graph.data_edges {
+		if edge.to.node == operation_node {
+			continue;
+		}
+		if edge.from.node == operation_node {
+			builder.add_data_edge(DataEdge {
+				from: constant_edge.from,
+				to: edge.to,
+			})?;
+		} else {
+			builder.add_data_edge(*edge)?;
+		}
+	}
+	for subgraph in &graph.subgraphs {
+		builder.add_subgraph(subgraph.clone())?;
+	}
+	for invocation in &graph.subgraph_invocations {
+		builder.add_subgraph_invocation(invocation.clone())?;
+	}
+	*graph = builder.build()?;
+	Ok(())
 }
 
 fn find_foldable_control_node(graph: &IRGraph) -> Option<(IrNodeId, IrNodeId, bool)> {
@@ -1580,6 +1758,19 @@ mod tests {
 		let mut node = operation(name, id, source, &[], &[]);
 		node.attributes
 			.insert(IR_PURITY_ATTRIBUTE.to_string(), IR_PURE_VALUE.to_string());
+		node
+	}
+
+	fn identity_operation(id: u32, source: u64, proven_pure: bool) -> IRNode {
+		let mut node = operation("identity", id, source, &["String"], &["String"]);
+		if proven_pure {
+			node.attributes
+				.insert(IR_PURITY_ATTRIBUTE.to_string(), IR_PURE_VALUE.to_string());
+		}
+		node.attributes.insert(
+			IR_CONSTANT_FOLD_ATTRIBUTE.to_string(),
+			IR_IDENTITY_FOLD_VALUE.to_string(),
+		);
 		node
 	}
 
@@ -2420,6 +2611,142 @@ mod tests {
 			optimized.node(IrNodeId(2)).unwrap().effects,
 			[EffectId::new("database.write").unwrap()]
 		);
+	}
+
+	#[test]
+	fn folds_a_proven_pure_identity_from_a_constant_and_is_idempotent() {
+		let build_graph = |reverse: bool| {
+			let mut builder = IRBuilder::new();
+			let mut nodes = vec![
+				entry_operation("route", 1, 10),
+				constant_operation(ConstantValue::STRING("value".to_string()), 2, 20),
+				identity_operation(3, 30, true),
+			];
+			let mut response = operation("response", 4, 40, &["String"], &[]);
+			response.op = IROp::RETURN;
+			response.returns = true;
+			nodes.push(response);
+			if reverse {
+				nodes.reverse();
+			}
+			for node in nodes {
+				builder.add_node(node).unwrap();
+			}
+			for (from, to) in [(1, 3), (3, 4)] {
+				builder
+					.add_control_edge(ControlEdge {
+						from: PortRef {
+							node: IrNodeId(from),
+							index: 0,
+						},
+						to: PortRef {
+							node: IrNodeId(to),
+							index: 0,
+						},
+					})
+					.unwrap();
+			}
+			for (from, to) in [(2, 3), (3, 4)] {
+				builder
+					.add_data_edge(DataEdge {
+						from: PortRef {
+							node: IrNodeId(from),
+							index: 0,
+						},
+						to: PortRef {
+							node: IrNodeId(to),
+							index: 0,
+						},
+					})
+					.unwrap();
+			}
+			builder.build().unwrap()
+		};
+
+		let first = build_graph(false);
+		let second = build_graph(true);
+		assert_eq!(first, second);
+
+		let (folded, report) = fold_constant_control_flow(first).unwrap();
+		assert_eq!(report.folded_nodes(), &[IrNodeId(3)]);
+		assert!(folded.node(IrNodeId(3)).is_none());
+		assert_eq!(
+			folded.data_edges(),
+			[DataEdge {
+				from: PortRef {
+					node: IrNodeId(2),
+					index: 0,
+				},
+				to: PortRef {
+					node: IrNodeId(4),
+					index: 0,
+				},
+			}]
+		);
+		assert_eq!(folded.control_edges().len(), 1);
+		assert_eq!(folded.control_edges()[0].to.node, IrNodeId(4));
+		assert_eq!(
+			folded.node(IrNodeId(4)).unwrap().source.related,
+			[
+				GraphElementId::NODE(GraphNodeId(20)),
+				GraphElementId::NODE(GraphNodeId(30)),
+			]
+		);
+
+		let (again, second_report) = fold_constant_control_flow(folded.clone()).unwrap();
+		assert!(second_report.folded_nodes().is_empty());
+		assert_eq!(again, folded);
+	}
+
+	#[test]
+	fn does_not_fold_an_identity_without_an_explicit_purity_guarantee() {
+		let mut builder = IRBuilder::new();
+		builder.add_node(entry_operation("route", 1, 10)).unwrap();
+		builder
+			.add_node(constant_operation(
+				ConstantValue::STRING("value".to_string()),
+				2,
+				20,
+			))
+			.unwrap();
+		builder.add_node(identity_operation(3, 30, false)).unwrap();
+		let mut response = operation("response", 4, 40, &["String"], &[]);
+		response.op = IROp::RETURN;
+		response.returns = true;
+		builder.add_node(response).unwrap();
+		for (from, to) in [(1, 3), (3, 4)] {
+			builder
+				.add_control_edge(ControlEdge {
+					from: PortRef {
+						node: IrNodeId(from),
+						index: 0,
+					},
+					to: PortRef {
+						node: IrNodeId(to),
+						index: 0,
+					},
+				})
+				.unwrap();
+		}
+		for (from, to) in [(2, 3), (3, 4)] {
+			builder
+				.add_data_edge(DataEdge {
+					from: PortRef {
+						node: IrNodeId(from),
+						index: 0,
+					},
+					to: PortRef {
+						node: IrNodeId(to),
+						index: 0,
+					},
+				})
+				.unwrap();
+		}
+		let original = builder.build().unwrap();
+		let (result, report) = fold_constant_control_flow(original.clone()).unwrap();
+
+		assert!(report.folded_nodes().is_empty());
+		assert_eq!(result, original);
 	}
 
 	#[test]

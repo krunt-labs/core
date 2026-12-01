@@ -14,7 +14,9 @@ use krunt_graph_model::{
 	EdgeKind, GraphDocument, Node, NodeId, NodeTypeId, PluginReference, PortDirection, PortId,
 	PortKind, Subgraph, SubgraphId,
 };
-use krunt_ir::{AsyncKind, EffectId, OperationId, TypeId};
+use krunt_ir::{
+	AsyncKind, EffectId, OperationId, TypeId, IR_CONSTANT_FOLD_ATTRIBUTE, IR_IDENTITY_FOLD_VALUE,
+};
 use krunt_plugin_api::{
 	CapabilityId, LoweredOperation, LoweredOperationKind, LoweredSubgraphBinding, NodeContract,
 	NodeDescriptor as CatalogNodeDescriptor, PluginApiError, PluginCatalogEntry, PluginManifest,
@@ -1351,7 +1353,8 @@ impl krunt_plugin_api::SemanticPlugin for BackendDslPlugin {
 					AsyncKind::SYNC,
 					[],
 				)
-				.with_attribute("backend.transform.kind", "IDENTITY"))
+				.with_attribute("backend.transform.kind", "IDENTITY")
+				.with_attribute(IR_CONSTANT_FOLD_ATTRIBUTE, IR_IDENTITY_FOLD_VALUE))
 			}
 			SUCCESS_RESPONSE_NODE_TYPE => {
 				let status_code =
@@ -5299,6 +5302,10 @@ mod tests {
 			&[TypeId::new(HTTP_REQUEST_TYPE).unwrap()]
 		);
 		assert_eq!(lowered.attributes()["backend.transform.kind"], "IDENTITY");
+		assert_eq!(
+			lowered.attributes()[IR_CONSTANT_FOLD_ATTRIBUTE],
+			IR_IDENTITY_FOLD_VALUE
+		);
 	}
 
 	#[test]
