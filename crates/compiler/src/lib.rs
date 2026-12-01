@@ -28,6 +28,23 @@ pub struct CompilationResult {
 	diagnostics: Diagnostics,
 }
 
+/// The ordered stages owned by the target-neutral compiler core.
+///
+/// Parsing and structural validation happen at the document/bridge boundary;
+/// target generation happens in the public pipeline adapter. Keeping the core
+/// stages here makes the orchestration contract explicit without making the
+/// compiler depend on a transport or framework.
+pub const COMPILER_CORE_STAGE_ORDER: &[CompilerStage] = &[
+	CompilerStage::PLUGIN_RESOLUTION,
+	CompilerStage::SEMANTIC_ANALYSIS,
+	CompilerStage::TYPE_ANALYSIS,
+	CompilerStage::CONTRACT_VALIDATION,
+	CompilerStage::CAPABILITY_RESOLUTION,
+	CompilerStage::WHOLE_GRAPH_VALIDATION,
+	CompilerStage::LOWERING,
+	CompilerStage::OPTIMIZATION,
+];
+
 impl CompilationResult {
 	pub fn ir(&self) -> Option<&IRGraph> {
 		self.ir.as_ref()
@@ -48,26 +65,47 @@ impl CompilationResult {
 
 /// Compile a validated structural graph through semantic plugins into IR.
 pub fn compile(document: &GraphDocument, plugins: &PluginRegistry) -> CompilationResult {
+	compile_with_observer(document, plugins, |_| {})
+}
+
+fn compile_with_observer<F>(
+	document: &GraphDocument,
+	plugins: &PluginRegistry,
+	mut observe: F,
+) -> CompilationResult
+where
+	F: FnMut(CompilerStage),
+{
 	let mut diagnostics = Diagnostics::new();
 	let mut contracts = BTreeMap::new();
 	let mut ambiguous_ports = BTreeSet::new();
 
+	observe(CompilerStage::PLUGIN_RESOLUTION);
 	for node in document.nodes() {
 		let Some(plugin) = plugins.resolve(node.type_id()) else {
 			diagnostics.push(missing_plugin_diagnostic(node));
 			continue;
 		};
-		diagnostics.extend(plugin.analyze_node(node));
 		let contract = plugin.contract(node);
-		validate_node_contract(node, &contract, &mut diagnostics);
 		contracts.insert(node.id(), contract);
+	}
+	if diagnostics.has_errors() {
+		return finish_compilation(diagnostics);
+	}
+
+	observe(CompilerStage::SEMANTIC_ANALYSIS);
+	for node in document.nodes() {
+		let Some(plugin) = plugins.resolve(node.type_id()) else {
+			unreachable!("plugin resolution was completed during plugin resolution");
+		};
+		diagnostics.extend(plugin.analyze_node(node));
 	}
 	diagnostics.extend(plugins.analyze_graph(document));
 	let mut lowered_operations = BTreeMap::new();
 	if !diagnostics.has_errors() {
 		for node in document.nodes() {
 			let Some(plugin) = plugins.resolve(node.type_id()) else {
-				unreachable!("plugin resolution was completed during semantic analysis");
+				unreachable!("plugin resolution was completed during plugin resolution");
 			};
 			match plugin.lower_node_in_document(node, document) {
 				Ok(lowered) => {
@@ -77,63 +115,51 @@ pub fn compile(document: &GraphDocument, plugins: &PluginRegistry) -> Compilatio
 			}
 		}
 	}
-
-	let inferred_types = if !diagnostics.has_errors() {
-		infer_data_types(
-			document,
-			&contracts,
-			&lowered_operations,
-			&mut ambiguous_ports,
-			&mut diagnostics,
-		)
-	} else {
-		BTreeMap::new()
-	};
-	if !diagnostics.has_errors() {
-		resolve_capabilities(document, &contracts, &mut diagnostics);
-	}
-	if !diagnostics.has_errors() {
-		validate_whole_graph(document, &contracts, &mut diagnostics);
-	}
 	if diagnostics.has_errors() {
-		diagnostics.sort_canonical();
-		return CompilationResult {
-			ir: None,
-			diagnostics,
-		};
+		return finish_compilation(diagnostics);
 	}
 
-	let mut builder = IRBuilder::new();
-	let mut port_bindings = BTreeMap::new();
-	let mut resolved_ambiguous_ports = BTreeSet::new();
+	observe(CompilerStage::TYPE_ANALYSIS);
+	let inferred_types = infer_data_types(
+		document,
+		&contracts,
+		&lowered_operations,
+		&mut ambiguous_ports,
+		&mut diagnostics,
+	);
+	if diagnostics.has_errors() {
+		return finish_compilation(diagnostics);
+	}
 
-	for (index, node) in document.nodes().iter().enumerate() {
-		let ir_id = krunt_ir::IrNodeId((index + 1) as u32);
+	observe(CompilerStage::CONTRACT_VALIDATION);
+	for node in document.nodes() {
 		let contract = contracts
 			.get(&node.id())
-			.expect("contracts were collected during semantic analysis");
-
+			.expect("contracts were collected during plugin resolution");
+		validate_node_contract(node, contract, &mut diagnostics);
+	}
+	if diagnostics.has_errors() {
+		return finish_compilation(diagnostics);
+	}
+	let mut specialized_operations = BTreeMap::new();
+	let mut resolved_ambiguous_ports = BTreeSet::new();
+	for node in document.nodes() {
+		let contract = contracts
+			.get(&node.id())
+			.expect("contracts were collected during plugin resolution");
 		let lowered = lowered_operations
 			.get(&node.id())
 			.cloned()
-			.expect("all nodes were lowered before IR construction");
+			.expect("all nodes were lowered during semantic analysis");
 		resolve_ambiguous_ports_from_lowering(
 			node,
 			&lowered,
 			&ambiguous_ports,
 			&mut resolved_ambiguous_ports,
 		);
-		let lowered = specialize_lowered_operation(node, lowered, &inferred_types);
-		if !validate_lowered_operation(node, contract, &lowered, &mut diagnostics) {
-			continue;
-		}
-		register_port_bindings(node, ir_id, &mut port_bindings, &mut diagnostics);
-		let ir_node = ir_node(node, ir_id, lowered, contract);
-		if let Err(error) = builder.add_node(ir_node) {
-			diagnostics.push(ir_build_diagnostic(
-				GraphElementId::node(krunt_graph_model::NodeId::new(node.id().as_u64()).unwrap()),
-				error,
-			));
+		let specialized = specialize_lowered_operation(node, lowered, &inferred_types);
+		if validate_lowered_operation(node, contract, &specialized, &mut diagnostics) {
+			specialized_operations.insert(node.id(), specialized);
 		}
 	}
 	for port in ambiguous_ports.difference(&resolved_ambiguous_ports) {
@@ -146,7 +172,45 @@ pub fn compile(document: &GraphDocument, plugins: &PluginRegistry) -> Compilatio
 			.map(|edge| RelatedElement::new(GraphElementId::EDGE(edge.id())));
 		diagnostics.push(ambiguous_type_diagnostic(*port, related));
 	}
+	if diagnostics.has_errors() {
+		return finish_compilation(diagnostics);
+	}
 
+	observe(CompilerStage::CAPABILITY_RESOLUTION);
+	resolve_capabilities(document, &contracts, &mut diagnostics);
+	if diagnostics.has_errors() {
+		return finish_compilation(diagnostics);
+	}
+
+	observe(CompilerStage::WHOLE_GRAPH_VALIDATION);
+	validate_whole_graph(document, &contracts, &mut diagnostics);
+	if diagnostics.has_errors() {
+		return finish_compilation(diagnostics);
+	}
+
+	observe(CompilerStage::LOWERING);
+	let mut builder = IRBuilder::new();
+	let mut port_bindings = BTreeMap::new();
+
+	for (index, node) in document.nodes().iter().enumerate() {
+		let ir_id = krunt_ir::IrNodeId((index + 1) as u32);
+		let contract = contracts
+			.get(&node.id())
+			.expect("contracts were collected during plugin resolution");
+
+		let lowered = specialized_operations
+			.get(&node.id())
+			.cloned()
+			.expect("all operations passed contract validation before IR construction");
+		register_port_bindings(node, ir_id, &mut port_bindings, &mut diagnostics);
+		let ir_node = ir_node(node, ir_id, lowered, contract);
+		if let Err(error) = builder.add_node(ir_node) {
+			diagnostics.push(ir_build_diagnostic(
+				GraphElementId::node(krunt_graph_model::NodeId::new(node.id().as_u64()).unwrap()),
+				error,
+			));
+		}
+	}
 	if !diagnostics.has_errors() {
 		let subgraph_ports: BTreeSet<_> = document
 			.subgraphs()
@@ -195,21 +259,24 @@ pub fn compile(document: &GraphDocument, plugins: &PluginRegistry) -> Compilatio
 		None
 	} else {
 		match builder.build() {
-			Ok(ir) => match optimize_ir(ir) {
-				Ok(ir) => Some(ir),
-				Err(error) => {
-					diagnostics.push(optimization_diagnostic(
-						GraphElementId::GRAPH(
-							krunt_graph_model::GraphId::new(
-								document.metadata().graph_id().as_u64(),
-							)
-							.unwrap(),
-						),
-						error,
-					));
-					None
+			Ok(ir) => {
+				observe(CompilerStage::OPTIMIZATION);
+				match optimize_ir(ir) {
+					Ok(ir) => Some(ir),
+					Err(error) => {
+						diagnostics.push(optimization_diagnostic(
+							GraphElementId::GRAPH(
+								krunt_graph_model::GraphId::new(
+									document.metadata().graph_id().as_u64(),
+								)
+								.unwrap(),
+							),
+							error,
+						));
+						None
+					}
 				}
-			},
+			}
 			Err(error) => {
 				diagnostics.push(ir_build_diagnostic(
 					GraphElementId::GRAPH(
@@ -225,6 +292,14 @@ pub fn compile(document: &GraphDocument, plugins: &PluginRegistry) -> Compilatio
 
 	diagnostics.sort_canonical();
 	CompilationResult { ir, diagnostics }
+}
+
+fn finish_compilation(mut diagnostics: Diagnostics) -> CompilationResult {
+	diagnostics.sort_canonical();
+	CompilationResult {
+		ir: None,
+		diagnostics,
+	}
 }
 
 fn optimize_ir(ir: IRGraph) -> Result<IRGraph, BuildError> {
@@ -2990,6 +3065,34 @@ mod tests {
 		assert_eq!(
 			result.diagnostics().as_slice()[0].code().as_str(),
 			"TYPE.MISSING_REFERENCE"
+		);
+	}
+
+	#[test]
+	fn compiler_executes_stages_in_the_declared_order() {
+		let mut observed = Vec::new();
+		let result = compile_with_observer(&document(), &registry(), |stage| observed.push(stage));
+
+		assert!(!result.has_errors());
+		assert_eq!(observed, COMPILER_CORE_STAGE_ORDER);
+	}
+
+	#[test]
+	fn compiler_short_circuits_after_semantic_errors() {
+		let mut observed = Vec::new();
+		let result =
+			compile_with_observer(&document(), &registry_with_semantic_error(true), |stage| {
+				observed.push(stage)
+			});
+
+		assert!(result.has_errors());
+		assert!(result.ir().is_none());
+		assert_eq!(
+			observed,
+			[
+				CompilerStage::PLUGIN_RESOLUTION,
+				CompilerStage::SEMANTIC_ANALYSIS,
+			]
 		);
 	}
 

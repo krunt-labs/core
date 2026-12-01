@@ -8,7 +8,7 @@
 use krunt_backend_dsl::BackendDslPlugin;
 use krunt_codegen_nestjs::{NestJsBackend, NestJsGenerationError};
 use krunt_codegen_typescript::{TypeScriptBackend, TypeScriptLoweringError};
-use krunt_diagnostics::Diagnostics;
+use krunt_diagnostics::{CompilerStage, Diagnostics};
 use krunt_framework_backend::{ArchiveError, GeneratedProject};
 use krunt_graph_model::GraphDocument;
 use krunt_plugin_api::{PluginCatalogEntry, PluginRegistry};
@@ -28,6 +28,25 @@ pub enum LanguageTarget {
 pub enum FrameworkTarget {
 	NESTJS,
 }
+
+/// The complete user-facing compiler stage order.
+///
+/// Parsing and structural validation belong to the JSON/document adapter;
+/// stages between them and code generation are delegated to the target-neutral
+/// compiler core and target backends respectively.
+pub const PIPELINE_STAGE_ORDER: &[CompilerStage] = &[
+	CompilerStage::PARSE,
+	CompilerStage::STRUCTURAL_VALIDATION,
+	CompilerStage::PLUGIN_RESOLUTION,
+	CompilerStage::SEMANTIC_ANALYSIS,
+	CompilerStage::TYPE_ANALYSIS,
+	CompilerStage::CONTRACT_VALIDATION,
+	CompilerStage::CAPABILITY_RESOLUTION,
+	CompilerStage::WHOLE_GRAPH_VALIDATION,
+	CompilerStage::LOWERING,
+	CompilerStage::OPTIMIZATION,
+	CompilerStage::CODE_GENERATION,
+];
 
 /// A language/framework target pair.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -377,6 +396,19 @@ mod tests {
 		assert_eq!(
 			duplicate.related()[0].element(),
 			GraphElementId::NODE(NodeId::new(1).unwrap())
+		);
+	}
+
+	#[test]
+	fn exposes_the_complete_stage_order_across_adapter_boundaries() {
+		assert_eq!(PIPELINE_STAGE_ORDER.first(), Some(&CompilerStage::PARSE));
+		assert_eq!(
+			&PIPELINE_STAGE_ORDER[2..10],
+			krunt_compiler::COMPILER_CORE_STAGE_ORDER
+		);
+		assert_eq!(
+			PIPELINE_STAGE_ORDER.last(),
+			Some(&CompilerStage::CODE_GENERATION)
 		);
 	}
 }

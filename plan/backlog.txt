@@ -184,13 +184,15 @@ silently repair missing contract facts.
 
 ### BL-030 — Make the compiler pipeline contract explicit
 
-- `[ ]` Document and test the exact stage order: parse/schema, plugin resolve,
+- `[x]` Document and test the exact stage order: parse/schema, plugin resolve,
   graph views, semantic analysis, type solving, contracts/capabilities,
   whole-graph validation, lowering, optimization, and generation.
-- `[ ]` Add stage-level fixtures proving short-circuit behavior and stable
+- `[x]` Add stage-level fixtures proving short-circuit behavior and stable
   diagnostics when multiple stages find errors.
-- `[ ]` Ensure CLI/service/WASM adapters expose equivalent request, response,
-  error, and determinism behavior.
+- `[~]` Ensure CLI/service/WASM adapters expose equivalent request, response,
+  error, and determinism behavior. The shared JSON bridge and WASM adapter now
+  have equivalence coverage; separate CLI and service hosts remain future
+  adapter work.
 
 ### BL-031 — Version and verify universal IR
 

@@ -21,11 +21,35 @@ pub fn compile_json(request_json: String) -> String {
 
 #[cfg(test)]
 mod tests {
+	use krunt_compiler_bridge::handle_json;
+	use serde_json::json;
+
 	use super::compile_json;
 
 	#[test]
 	fn returns_a_json_error_for_an_invalid_envelope() {
 		let response = compile_json("not-json".to_string());
 		assert!(response.contains("error"));
+	}
+
+	#[test]
+	fn wasm_adapter_matches_the_shared_json_bridge() {
+		let document: serde_json::Value = serde_json::from_str(include_str!(
+			"../../compiler-pipeline/tests/fixtures/http-route-acceptance.json"
+		))
+		.expect("the shared acceptance fixture should be valid JSON");
+		let request = serde_json::to_string(&json!({
+			"protocol_version": 1,
+			"request_id": "wasm-equivalence-0001",
+			"operation": "VALIDATE",
+			"target": {"language": "TYPESCRIPT", "framework": "NESTJS"},
+			"document": document,
+		}))
+		.expect("the bridge request should serialize");
+
+		assert_eq!(
+			compile_json(request.clone()),
+			handle_json(&request).expect("the shared bridge should accept the request")
+		);
 	}
 }
