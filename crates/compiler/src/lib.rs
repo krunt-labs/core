@@ -9,10 +9,10 @@ use krunt_diagnostics::{
 };
 use krunt_graph_model::{EdgeKind, GraphDocument, Node, NodeId, PortDirection, PortId, PortKind};
 use krunt_ir::{
-	eliminate_unreachable_nodes, fold_constant_control_flow, BuildError, ControlEdge, DataEdge,
-	GraphNodeId, GraphPortId, GraphSubgraphId, IRBuilder, IRGraph, IRNode, IROp, IRSubgraph,
-	IRSubgraphBinding, IRSubgraphBoundary, IRSubgraphInvocation, PortRef, SourceMap,
-	SubgraphBoundaryKind, TypeId,
+	eliminate_unreachable_nodes, fold_constant_control_flow, prune_unused_dependencies, BuildError,
+	ControlEdge, DataEdge, GraphNodeId, GraphPortId, GraphSubgraphId, IRBuilder, IRGraph, IRNode,
+	IROp, IRSubgraph, IRSubgraphBinding, IRSubgraphBoundary, IRSubgraphInvocation, PortRef,
+	SourceMap, SubgraphBoundaryKind, TypeId, IR_PURE_VALUE, IR_PURITY_ATTRIBUTE,
 };
 use krunt_plugin_api::{
 	CapabilityId, LoweredOperation, LoweredOperationKind, NodeContract, PluginRegistry,
@@ -304,6 +304,7 @@ fn finish_compilation(mut diagnostics: Diagnostics) -> CompilationResult {
 
 fn optimize_ir(ir: IRGraph) -> Result<IRGraph, BuildError> {
 	let (ir, _constant_fold_report) = fold_constant_control_flow(ir)?;
+	let (ir, _dependency_report) = prune_unused_dependencies(ir)?;
 	let (ir, _reachability_report) = eliminate_unreachable_nodes(ir)?;
 	Ok(ir)
 }
@@ -1596,6 +1597,14 @@ fn ir_node(
 	lowered: LoweredOperation,
 	contract: &NodeContract,
 ) -> IRNode {
+	let mut attributes = lowered.attributes().clone();
+	if contract
+		.guarantees()
+		.iter()
+		.any(|capability| capability.as_str() == "pure")
+	{
+		attributes.insert(IR_PURITY_ATTRIBUTE.to_string(), IR_PURE_VALUE.to_string());
+	}
 	IRNode {
 		id,
 		op: if lowered.returns() {
@@ -1629,7 +1638,7 @@ fn ir_node(
 		output_types: lowered.output_types().to_vec(),
 		async_kind: lowered.async_kind(),
 		effects: lowered.effects().to_vec(),
-		attributes: lowered.attributes().clone(),
+		attributes,
 		returns: lowered.returns(),
 		source: SourceMap::node(GraphNodeId(node.id().as_u64())),
 	}

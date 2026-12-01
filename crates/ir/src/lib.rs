@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// Attribute written by the compiler when a semantic contract explicitly
+/// guarantees that an operation is pure.
+pub const IR_PURITY_ATTRIBUTE: &str = "krunt.ir.purity";
+pub const IR_PURE_VALUE: &str = "PURE";
+
 /// Stable identifier of a graph node in the user's source document.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct GraphNodeId(pub u64);
@@ -728,6 +733,12 @@ pub struct OptimizationReport {
 	removed_nodes: Vec<IrNodeId>,
 }
 
+/// Report from deterministic pure-dependency pruning.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DependencyPruningReport {
+	removed_nodes: Vec<IrNodeId>,
+}
+
 /// Report from deterministic constant-control-flow folding.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ConstantFoldReport {
@@ -870,23 +881,157 @@ impl OptimizationReport {
 	}
 }
 
-/// Remove IR operations that cannot contribute to an explicit entry operation.
+impl DependencyPruningReport {
+	pub fn removed_nodes(&self) -> &[IrNodeId] {
+		&self.removed_nodes
+	}
+}
+
+/// Remove explicitly pure execution steps whose data outputs are unused.
+///
+/// The pass is deliberately narrower than general dead-code elimination. A
+/// node is eligible only when its semantic contract has marked it as `PURE`,
+/// its resolved effect set is empty, and it is synchronous. Control edges are
+/// rewired through the removed step, while every successor receives the
+/// removed node's source mapping as a related source. Effectful, asynchronous,
+/// structured-control, declaration, and subgraph operations are preserved.
+pub fn prune_unused_dependencies(
+	mut graph: IRGraph,
+) -> Result<(IRGraph, DependencyPruningReport), BuildError> {
+	let mut removed_nodes = BTreeMap::new();
+
+	while let Some(candidate) = find_prunable_dependency(&graph).cloned() {
+		let incoming_control: Vec<_> = graph
+			.control_edges
+			.iter()
+			.filter(|edge| edge.to.node == candidate.id)
+			.copied()
+			.collect();
+		let outgoing_control: Vec<_> = graph
+			.control_edges
+			.iter()
+			.filter(|edge| edge.from.node == candidate.id)
+			.copied()
+			.collect();
+		let candidate_sources = std::iter::once(candidate.source.primary)
+			.chain(candidate.source.related.iter().copied())
+			.collect::<Vec<_>>();
+		let mut builder = IRBuilder::new();
+
+		for node in &graph.nodes {
+			if node.id == candidate.id {
+				continue;
+			}
+			let mut node = node.clone();
+			if outgoing_control.iter().any(|edge| edge.to.node == node.id) {
+				node.source = node.source.clone().with_related(candidate_sources.clone());
+			}
+			builder.add_node(node)?;
+		}
+
+		let mut control_edges = graph
+			.control_edges
+			.iter()
+			.filter(|edge| edge.from.node != candidate.id && edge.to.node != candidate.id)
+			.copied()
+			.collect::<std::collections::BTreeSet<_>>();
+		for incoming in &incoming_control {
+			for outgoing in &outgoing_control {
+				control_edges.insert(ControlEdge {
+					from: incoming.from,
+					to: outgoing.to,
+				});
+			}
+		}
+		for edge in control_edges {
+			builder.add_control_edge(edge)?;
+		}
+		for edge in &graph.data_edges {
+			if edge.from.node != candidate.id && edge.to.node != candidate.id {
+				builder.add_data_edge(*edge)?;
+			}
+		}
+		for subgraph in &graph.subgraphs {
+			builder.add_subgraph(subgraph.clone())?;
+		}
+		for invocation in &graph.subgraph_invocations {
+			builder.add_subgraph_invocation(invocation.clone())?;
+		}
+
+		graph = builder.build()?;
+		removed_nodes.insert(candidate.id, ());
+	}
+
+	Ok((
+		graph,
+		DependencyPruningReport {
+			removed_nodes: removed_nodes.into_keys().collect(),
+		},
+	))
+}
+
+fn find_prunable_dependency(graph: &IRGraph) -> Option<&IRNode> {
+	let subgraph_nodes: BTreeMap<_, _> = graph
+		.subgraphs
+		.iter()
+		.flat_map(|subgraph| subgraph.nodes.iter().copied().map(|node| (node, ())))
+		.collect();
+	let boundary_targets: BTreeMap<_, _> = graph
+		.subgraphs
+		.iter()
+		.flat_map(|subgraph| {
+			subgraph
+				.inputs
+				.iter()
+				.chain(subgraph.outputs.iter())
+				.map(|boundary| (boundary.target.node, ()))
+		})
+		.collect();
+
+	graph.nodes.iter().find(|node| {
+		matches!(node.op, IROp::OPERATION { .. })
+			&& node.async_kind == AsyncKind::SYNC
+			&& node.effects.is_empty()
+			&& !node.returns
+			&& node
+				.attributes
+				.get(IR_PURITY_ATTRIBUTE)
+				.is_some_and(|value| value == IR_PURE_VALUE)
+			&& !subgraph_nodes.contains_key(&node.id)
+			&& !boundary_targets.contains_key(&node.id)
+			&& !graph
+				.data_edges
+				.iter()
+				.any(|edge| edge.from.node == node.id)
+			&& !graph
+				.control_edges
+				.iter()
+				.any(|edge| edge.from.node == node.id && edge.to.node == node.id)
+	})
+}
+
+/// Remove IR operations that cannot contribute to an entry, return, or effect.
 ///
 /// The pass preserves control-reachable operations and recursively preserves
-/// producers of data consumed by those operations. If the graph has no ENTRY
-/// operation, it is returned unchanged because the optimizer cannot establish
-/// a safe execution root. Explicit module-level declarations are preserved
-/// because generators consume them independently of execution reachability.
+/// producers of data consumed by those operations. If the graph has no ENTRY,
+/// return, or effect root, it is returned unchanged because the optimizer
+/// cannot establish a safe execution root. Explicit module-level declarations
+/// are preserved because generators consume them independently of execution
+/// reachability. Effectful and return operations remain roots even when an
+/// invalid or partial IR graph has no ENTRY; optimization must not discard
+/// observable behavior merely because a control root is missing.
 pub fn eliminate_unreachable_nodes(
 	graph: IRGraph,
 ) -> Result<(IRGraph, OptimizationReport), BuildError> {
-	let entry_nodes: Vec<_> = graph
+	let root_nodes: Vec<_> = graph
 		.nodes
 		.iter()
-		.filter(|node| matches!(&node.op, IROp::ENTRY { .. }))
+		.filter(|node| {
+			matches!(&node.op, IROp::ENTRY { .. }) || node.returns || !node.effects.is_empty()
+		})
 		.map(|node| node.id)
 		.collect();
-	if entry_nodes.is_empty() {
+	if root_nodes.is_empty() {
 		return Ok((
 			graph,
 			OptimizationReport {
@@ -896,7 +1041,7 @@ pub fn eliminate_unreachable_nodes(
 	}
 
 	let mut reachable = BTreeMap::new();
-	let mut worklist = entry_nodes;
+	let mut worklist = root_nodes;
 	while let Some(node) = worklist.pop() {
 		if reachable.insert(node, ()).is_some() {
 			continue;
@@ -996,6 +1141,19 @@ mod tests {
 		node.op = IROp::ENTRY {
 			name: OperationId::new(name).unwrap(),
 		};
+		node
+	}
+
+	fn pure_operation(name: &str, id: u32, source: u64) -> IRNode {
+		let mut node = operation(name, id, source, &[], &[]);
+		node.attributes
+			.insert(IR_PURITY_ATTRIBUTE.to_string(), IR_PURE_VALUE.to_string());
+		node
+	}
+
+	fn effect_operation(name: &str, id: u32, source: u64, effect: &str) -> IRNode {
+		let mut node = operation(name, id, source, &[], &[]);
+		node.effects.push(EffectId::new(effect).unwrap());
 		node
 	}
 
@@ -1363,6 +1521,93 @@ mod tests {
 		assert_eq!(
 			optimized.node(IrNodeId(2)).unwrap().source.primary,
 			GraphElementId::NODE(GraphNodeId(20))
+		);
+	}
+
+	#[test]
+	fn prunes_explicitly_pure_dependencies_and_preserves_effect_source_maps() {
+		let mut builder = IRBuilder::new();
+		builder.add_node(entry_operation("route", 1, 10)).unwrap();
+		builder.add_node(pure_operation("identity", 2, 20)).unwrap();
+		builder
+			.add_node(effect_operation("write", 3, 30, "database.write"))
+			.unwrap();
+		let mut response = entry_operation("response", 4, 40);
+		response.op = IROp::RETURN;
+		response.returns = true;
+		builder.add_node(response).unwrap();
+		for (from, to) in [(1, 2), (2, 3), (3, 4)] {
+			builder
+				.add_control_edge(ControlEdge {
+					from: PortRef {
+						node: IrNodeId(from),
+						index: 0,
+					},
+					to: PortRef {
+						node: IrNodeId(to),
+						index: 0,
+					},
+				})
+				.unwrap();
+		}
+
+		let (optimized, report) = prune_unused_dependencies(builder.build().unwrap()).unwrap();
+
+		assert_eq!(report.removed_nodes(), &[IrNodeId(2)]);
+		assert!(optimized.node(IrNodeId(2)).is_none());
+		assert_eq!(optimized.control_edges().len(), 2);
+		assert_eq!(
+			optimized.control_edges()[0],
+			ControlEdge {
+				from: PortRef {
+					node: IrNodeId(1),
+					index: 0,
+				},
+				to: PortRef {
+					node: IrNodeId(3),
+					index: 0,
+				},
+			}
+		);
+		let effect = optimized.node(IrNodeId(3)).unwrap();
+		assert_eq!(effect.effects, [EffectId::new("database.write").unwrap()]);
+		assert_eq!(
+			effect.source.related,
+			[GraphElementId::NODE(GraphNodeId(20))]
+		);
+	}
+
+	#[test]
+	fn dependency_pruning_preserves_effects_and_is_idempotent() {
+		let mut builder = IRBuilder::new();
+		builder.add_node(entry_operation("route", 1, 10)).unwrap();
+		builder
+			.add_node(effect_operation("write", 2, 20, "database.write"))
+			.unwrap();
+		builder
+			.add_control_edge(ControlEdge {
+				from: PortRef {
+					node: IrNodeId(1),
+					index: 0,
+				},
+				to: PortRef {
+					node: IrNodeId(2),
+					index: 0,
+				},
+			})
+			.unwrap();
+
+		let graph = builder.build().unwrap();
+		let (optimized, report) = prune_unused_dependencies(graph).unwrap();
+		let (again, second_report) = prune_unused_dependencies(optimized.clone()).unwrap();
+
+		assert!(report.removed_nodes().is_empty());
+		assert!(second_report.removed_nodes().is_empty());
+		assert_eq!(again, optimized);
+		assert_eq!(optimized.nodes().len(), 2);
+		assert_eq!(
+			optimized.node(IrNodeId(2)).unwrap().effects,
+			[EffectId::new("database.write").unwrap()]
 		);
 	}
 

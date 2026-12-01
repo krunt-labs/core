@@ -16,7 +16,7 @@ use krunt_graph_model::{
 };
 use krunt_ir::{AsyncKind, EffectId, OperationId, TypeId};
 use krunt_plugin_api::{
-	LoweredOperation, LoweredOperationKind, LoweredSubgraphBinding, NodeContract,
+	CapabilityId, LoweredOperation, LoweredOperationKind, LoweredSubgraphBinding, NodeContract,
 	NodeDescriptor as CatalogNodeDescriptor, PluginApiError, PluginCatalogEntry, PluginManifest,
 	PluginRegistry, PortContract, PortDescriptor as CatalogPortDescriptor,
 	PropertyDescriptor as CatalogPropertyDescriptor, PropertyKind as CatalogPropertyKind,
@@ -1965,7 +1965,7 @@ fn transform_contract() -> NodeContract {
 		],
 		[],
 		[],
-		[],
+		[CapabilityId::new("pure").expect("static capability is valid")],
 		AsyncKind::SYNC,
 		[],
 	)
