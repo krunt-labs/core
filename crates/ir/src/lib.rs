@@ -4,33 +4,33 @@
 //! any other target. It represents the result of semantic lowering in a form
 //! that multiple generators can consume.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
 /// Stable identifier of a graph node in the user's source document.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct GraphNodeId(pub u64);
 
 /// Stable identifier of a graph port in the user's source document.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct GraphPortId(pub u64);
 
 /// Stable identifier of a graph edge in the user's source document.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct GraphEdgeId(pub u64);
 
 /// Stable identifier of a source subgraph.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct GraphSubgraphId(pub u64);
 
 /// Stable identifier of an IR node.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct IrNodeId(pub u32);
 
 /// A source element that can explain an IR construct or diagnostic.
 #[allow(non_camel_case_types)]
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id")]
 pub enum GraphElementId {
 	NODE(GraphNodeId),
@@ -42,7 +42,7 @@ pub enum GraphElementId {
 ///
 /// The IR does not infer or interpret types. It only refuses an empty type
 /// identity, because an executable IR must not contain an unresolved type.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct TypeId(String);
 
 impl TypeId {
@@ -60,7 +60,7 @@ impl TypeId {
 }
 
 /// A stable semantic operation name supplied by a plugin during lowering.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct OperationId(String);
 
 impl OperationId {
@@ -78,7 +78,7 @@ impl OperationId {
 }
 
 /// Mapping from one IR node back to source graph elements.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SourceMap {
 	pub primary: GraphElementId,
 	pub related: Vec<GraphElementId>,
@@ -103,7 +103,7 @@ impl SourceMap {
 
 /// Whether an operation is synchronous or produces an asynchronous value.
 #[allow(non_camel_case_types)]
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum AsyncKind {
 	SYNC,
 	ASYNC,
@@ -111,7 +111,7 @@ pub enum AsyncKind {
 
 /// A target-neutral compile-time value.
 #[allow(non_camel_case_types)]
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum ConstantValue {
 	BOOLEAN(bool),
 	INTEGER(i64),
@@ -138,7 +138,7 @@ impl ConstantValue {
 }
 
 /// A resolved observable effect of an operation.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct EffectId(String);
 
 impl EffectId {
@@ -157,7 +157,7 @@ impl EffectId {
 
 /// Domain-neutral operation kinds for the initial canonical IR.
 #[allow(non_camel_case_types)]
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum IROp {
 	CONSTANT { value: ConstantValue },
 	DECLARATION { name: OperationId },
@@ -172,14 +172,14 @@ pub enum IROp {
 }
 
 /// A reference to one input or output slot on an IR node.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct PortRef {
 	pub node: IrNodeId,
 	pub index: u16,
 }
 
 /// An immutable operation in the canonical IR graph.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct IRNode {
 	pub id: IrNodeId,
 	pub op: IROp,
@@ -193,14 +193,14 @@ pub struct IRNode {
 }
 
 /// A control-flow relationship between two IR operations.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ControlEdge {
 	pub from: PortRef,
 	pub to: PortRef,
 }
 
 /// A typed value relationship between an output and an input slot.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct DataEdge {
 	pub from: PortRef,
 	pub to: PortRef,
@@ -208,14 +208,14 @@ pub struct DataEdge {
 
 /// The semantic kind of a reusable subgraph boundary.
 #[allow(non_camel_case_types)]
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum SubgraphBoundaryKind {
 	EXECUTION,
 	DATA,
 }
 
 /// A source subgraph boundary connected to an operation inside its body.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct IRSubgraphBoundary {
 	pub port: GraphPortId,
 	pub target: PortRef,
@@ -224,7 +224,7 @@ pub struct IRSubgraphBoundary {
 }
 
 /// A typed argument binding between a subgraph invocation and its formal boundary.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct IRSubgraphBinding {
 	pub port: GraphPortId,
 	pub invocation_port: PortRef,
@@ -233,7 +233,7 @@ pub struct IRSubgraphBinding {
 }
 
 /// Typed call-site argument bindings for one reusable subgraph invocation.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct IRSubgraphInvocation {
 	pub node: GraphNodeId,
 	pub ir_node: IrNodeId,
@@ -243,7 +243,7 @@ pub struct IRSubgraphInvocation {
 }
 
 /// A reusable, non-recursive executable subgraph definition.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct IRSubgraph {
 	pub id: GraphSubgraphId,
 	pub nodes: Vec<IrNodeId>,
@@ -270,7 +270,7 @@ impl IRSubgraph {
 }
 
 /// The validated immutable IR consumed by compiler passes and generators.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct IRGraph {
 	version: u32,
 	nodes: Vec<IRNode>,
@@ -282,6 +282,7 @@ pub struct IRGraph {
 
 impl IRGraph {
 	pub const CURRENT_VERSION: u32 = 4;
+	pub const MIN_SUPPORTED_VERSION: u32 = 3;
 
 	pub fn node(&self, id: IrNodeId) -> Option<&IRNode> {
 		self.nodes
@@ -313,7 +314,109 @@ impl IRGraph {
 	pub fn subgraph_invocations(&self) -> &[IRSubgraphInvocation] {
 		&self.subgraph_invocations
 	}
+
+	/// Parse and validate a serialized IR graph, applying supported migrations.
+	pub fn from_json(input: &str) -> Result<Self, IRLoadError> {
+		Ok(Self::from_json_with_migrations(input)?.graph)
+	}
+
+	/// Parse a serialized IR graph and report every compatibility migration.
+	pub fn from_json_with_migrations(input: &str) -> Result<LoadedIRGraph, IRLoadError> {
+		let mut value: serde_json::Value = serde_json::from_str(input)
+			.map_err(|error| IRLoadError::INVALID_JSON(error.to_string()))?;
+		let object = value.as_object_mut().ok_or(IRLoadError::MISSING_VERSION)?;
+		let version = object
+			.get("version")
+			.and_then(serde_json::Value::as_u64)
+			.and_then(|value| u32::try_from(value).ok())
+			.ok_or(IRLoadError::MISSING_VERSION)?;
+		if !(Self::MIN_SUPPORTED_VERSION..=Self::CURRENT_VERSION).contains(&version) {
+			return Err(IRLoadError::UNSUPPORTED_VERSION {
+				found: version,
+				current: Self::CURRENT_VERSION,
+			});
+		}
+
+		let mut migrations = Vec::new();
+		if version < Self::CURRENT_VERSION {
+			if version == 3 {
+				object.insert(
+					"subgraph_invocations".to_string(),
+					serde_json::Value::Array(Vec::new()),
+				);
+			}
+			object.insert(
+				"version".to_string(),
+				serde_json::Value::from(Self::CURRENT_VERSION),
+			);
+			migrations.push(IRMigration {
+				from_version: version,
+				to_version: Self::CURRENT_VERSION,
+			});
+		}
+
+		let graph: Self = serde_json::from_value(value)
+			.map_err(|error| IRLoadError::INVALID_JSON(error.to_string()))?;
+		let graph = IRBuilder::from_graph(graph).map_err(IRLoadError::INVALID_GRAPH)?;
+		Ok(LoadedIRGraph { graph, migrations })
+	}
 }
+
+/// One deterministic compatibility migration applied while loading IR.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IRMigration {
+	from_version: u32,
+	to_version: u32,
+}
+
+impl IRMigration {
+	pub fn from_version(&self) -> u32 {
+		self.from_version
+	}
+
+	pub fn to_version(&self) -> u32 {
+		self.to_version
+	}
+}
+
+/// A validated IR graph and the migrations used to load it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoadedIRGraph {
+	graph: IRGraph,
+	migrations: Vec<IRMigration>,
+}
+
+impl LoadedIRGraph {
+	pub fn graph(&self) -> &IRGraph {
+		&self.graph
+	}
+
+	pub fn into_graph(self) -> IRGraph {
+		self.graph
+	}
+
+	pub fn migrations(&self) -> &[IRMigration] {
+		&self.migrations
+	}
+}
+
+/// Errors raised while loading or migrating serialized IR.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IRLoadError {
+	INVALID_JSON(String),
+	MISSING_VERSION,
+	UNSUPPORTED_VERSION { found: u32, current: u32 },
+	INVALID_GRAPH(BuildError),
+}
+
+impl fmt::Display for IRLoadError {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(formatter, "{self:?}")
+	}
+}
+
+impl std::error::Error for IRLoadError {}
 
 /// Errors raised while constructing an IR graph.
 #[allow(non_camel_case_types)]
@@ -333,6 +436,7 @@ pub enum BuildError {
 	InvalidInputPort(PortRef),
 	MissingSubgraphBoundaryType(GraphPortId),
 	MISSING_SUBGRAPH_TARGET(GraphSubgraphId),
+	DUPLICATE_SUBGRAPH_INVOCATION(IrNodeId),
 	INVALID_SUBGRAPH_BINDING {
 		invocation: IrNodeId,
 		port: GraphPortId,
@@ -375,6 +479,26 @@ pub struct IRBuilder {
 impl IRBuilder {
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	fn from_graph(graph: IRGraph) -> Result<IRGraph, BuildError> {
+		let mut builder = Self::new();
+		for node in graph.nodes {
+			builder.add_node(node)?;
+		}
+		for edge in graph.control_edges {
+			builder.add_control_edge(edge)?;
+		}
+		for edge in graph.data_edges {
+			builder.add_data_edge(edge)?;
+		}
+		for subgraph in graph.subgraphs {
+			builder.add_subgraph(subgraph)?;
+		}
+		for invocation in graph.subgraph_invocations {
+			builder.add_subgraph_invocation(invocation)?;
+		}
+		builder.build()
 	}
 
 	pub fn add_node(&mut self, node: IRNode) -> Result<(), BuildError> {
@@ -452,7 +576,20 @@ impl IRBuilder {
 				self.validate_subgraph_boundary(boundary)?;
 			}
 		}
+		for node in self.nodes.values() {
+			if let IROp::SUBGRAPH { id } = &node.op {
+				if !self.subgraphs.contains_key(id) {
+					return Err(BuildError::MISSING_SUBGRAPH_TARGET(*id));
+				}
+			}
+		}
+		let mut invocation_nodes = BTreeMap::new();
 		for invocation in &self.subgraph_invocations {
+			if invocation_nodes.insert(invocation.ir_node, ()).is_some() {
+				return Err(BuildError::DUPLICATE_SUBGRAPH_INVOCATION(
+					invocation.ir_node,
+				));
+			}
 			self.validate_subgraph_invocation(invocation)?;
 		}
 		for edge in &self.control_edges {
@@ -482,6 +619,8 @@ impl IRBuilder {
 
 		self.control_edges.sort();
 		self.data_edges.sort();
+		self.subgraph_invocations
+			.sort_by_key(|invocation| (invocation.ir_node, invocation.node, invocation.target));
 
 		Ok(IRGraph {
 			version: IRGraph::CURRENT_VERSION,
@@ -532,6 +671,12 @@ impl IRBuilder {
 			),
 		] {
 			for binding in bindings {
+				if binding.invocation_port.node != invocation.ir_node {
+					return Err(BuildError::INVALID_SUBGRAPH_BINDING {
+						invocation: invocation.ir_node,
+						port: binding.port,
+					});
+				}
 				if types
 					.get(usize::from(binding.invocation_port.index))
 					.is_none_or(|type_id| type_id.as_str() != "ANY" && type_id != &binding.type_id)
@@ -1126,6 +1271,64 @@ mod tests {
 	}
 
 	#[test]
+	fn subgraph_invocation_order_is_deterministic_even_when_inserted_differently() {
+		let invocation = |node: u64, ir_node: u32, target: u64| IRSubgraphInvocation {
+			node: GraphNodeId(node),
+			ir_node: IrNodeId(ir_node),
+			target: GraphSubgraphId(target),
+			inputs: Vec::new(),
+			outputs: Vec::new(),
+		};
+		let subgraph = |id: u64| IRSubgraph {
+			id: GraphSubgraphId(id),
+			nodes: vec![IrNodeId(3)],
+			inputs: Vec::new(),
+			outputs: Vec::new(),
+		};
+		let subgraph_operation = |id: u32, target: u64, source: u64| IRNode {
+			id: IrNodeId(id),
+			op: IROp::SUBGRAPH {
+				id: GraphSubgraphId(target),
+			},
+			input_types: Vec::new(),
+			output_types: Vec::new(),
+			async_kind: AsyncKind::SYNC,
+			effects: Vec::new(),
+			attributes: BTreeMap::new(),
+			returns: false,
+			source: SourceMap::node(GraphNodeId(source)),
+		};
+
+		let mut first = IRBuilder::new();
+		first.add_node(subgraph_operation(1, 40, 10)).unwrap();
+		first.add_node(subgraph_operation(2, 41, 11)).unwrap();
+		first.add_node(operation("body", 3, 12, &[], &[])).unwrap();
+		first.add_subgraph(subgraph(40)).unwrap();
+		first.add_subgraph(subgraph(41)).unwrap();
+		first
+			.add_subgraph_invocation(invocation(102, 2, 41))
+			.unwrap();
+		first
+			.add_subgraph_invocation(invocation(101, 1, 40))
+			.unwrap();
+
+		let mut second = IRBuilder::new();
+		second.add_node(subgraph_operation(2, 41, 11)).unwrap();
+		second.add_node(subgraph_operation(1, 40, 10)).unwrap();
+		second.add_node(operation("body", 3, 12, &[], &[])).unwrap();
+		second.add_subgraph(subgraph(41)).unwrap();
+		second.add_subgraph(subgraph(40)).unwrap();
+		second
+			.add_subgraph_invocation(invocation(101, 1, 40))
+			.unwrap();
+		second
+			.add_subgraph_invocation(invocation(102, 2, 41))
+			.unwrap();
+
+		assert_eq!(first.build().unwrap(), second.build().unwrap());
+	}
+
+	#[test]
 	fn eliminates_unreachable_nodes_from_an_explicit_entry() {
 		let mut builder = IRBuilder::new();
 		builder.add_node(entry_operation("route", 1, 10)).unwrap();
@@ -1540,6 +1743,78 @@ mod tests {
 		assert_eq!(
 			builder.build(),
 			Err(BuildError::MissingSubgraphBoundaryType(GraphPortId(41)))
+		);
+	}
+
+	#[test]
+	fn loads_current_ir_and_migrates_the_previous_version_deterministically() {
+		let mut builder = IRBuilder::new();
+		builder
+			.add_node(operation("route", 1, 10, &[], &[]))
+			.unwrap();
+		let graph = builder.build().unwrap();
+		let mut legacy = serde_json::to_value(&graph).unwrap();
+		legacy["version"] = serde_json::Value::from(3_u32);
+		legacy
+			.as_object_mut()
+			.unwrap()
+			.remove("subgraph_invocations");
+
+		let loaded = IRGraph::from_json_with_migrations(&serde_json::to_string(&legacy).unwrap())
+			.expect("the previous IR version should have a deterministic migration");
+
+		assert_eq!(loaded.graph(), &graph);
+		assert_eq!(loaded.graph().version(), IRGraph::CURRENT_VERSION);
+		assert_eq!(
+			loaded.migrations(),
+			&[IRMigration {
+				from_version: 3,
+				to_version: IRGraph::CURRENT_VERSION,
+			}]
+		);
+	}
+
+	#[test]
+	fn rejects_unsupported_ir_versions_before_deserialization() {
+		let mut builder = IRBuilder::new();
+		builder
+			.add_node(operation("route", 1, 10, &[], &[]))
+			.unwrap();
+		let graph = builder.build().unwrap();
+		let mut future = serde_json::to_value(&graph).unwrap();
+		future["version"] = serde_json::Value::from(IRGraph::CURRENT_VERSION + 1);
+
+		assert_eq!(
+			IRGraph::from_json(&serde_json::to_string(&future).unwrap()),
+			Err(IRLoadError::UNSUPPORTED_VERSION {
+				found: IRGraph::CURRENT_VERSION + 1,
+				current: IRGraph::CURRENT_VERSION,
+			})
+		);
+	}
+
+	#[test]
+	fn rejects_subgraph_operations_without_a_definition() {
+		let mut builder = IRBuilder::new();
+		builder
+			.add_node(IRNode {
+				id: IrNodeId(1),
+				op: IROp::SUBGRAPH {
+					id: GraphSubgraphId(40),
+				},
+				input_types: Vec::new(),
+				output_types: Vec::new(),
+				async_kind: AsyncKind::SYNC,
+				effects: Vec::new(),
+				attributes: BTreeMap::new(),
+				returns: false,
+				source: SourceMap::node(GraphNodeId(10)),
+			})
+			.unwrap();
+
+		assert_eq!(
+			builder.build(),
+			Err(BuildError::MISSING_SUBGRAPH_TARGET(GraphSubgraphId(40)))
 		);
 	}
 

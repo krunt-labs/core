@@ -196,13 +196,13 @@ silently repair missing contract facts.
 
 ### BL-031 — Version and verify universal IR
 
-- `[ ]` Define universal IR compatibility/version policy and migration behavior
+- `[x]` Define universal IR compatibility/version policy and migration behavior
   for any public or persisted IR representation.
-- `[ ]` Verify every IR operation has explicit control/data dependencies, types,
+- `[x]` Verify every IR operation has explicit control/data dependencies, types,
   effects, async semantics, and source mappings.
-- `[ ]` Add insertion-order, repeat-lowering, construction-rejection, and
+- `[x]` Add insertion-order, repeat-lowering, construction-rejection, and
   source-map preservation fixtures.
-- `[ ]` Keep framework imports, filenames, editor state, and unresolved plugin
+- `[x]` Keep framework imports, filenames, editor state, and unresolved plugin
   property bags out of universal IR.
 
 ### BL-032 — Semantic-preserving optimization suite
